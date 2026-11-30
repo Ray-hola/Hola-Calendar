@@ -15,7 +15,8 @@ permissions:
 jobs:
   macos:
     name: macOS app
-    runs-on: macos-latest
+    # Pinned: a new default image would change the compiler and SDK under the release.
+    runs-on: macos-26
     defaults:
       run:
         working-directory: desktop/macos
@@ -40,6 +41,8 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           # ditto keeps the bundle, its signature and the Chinese file name intact.
           ditto -c -k --sequesterRsrc --keepParent "build/哗啦待办.app" "$GITHUB_WORKSPACE/dist/Hola-Desktop-macOS-$ver-universal.zip"
+      - name: Launch the packaged app
+        run: scripts/smoke-test.sh "$GITHUB_WORKSPACE"/dist/Hola-Desktop-macOS-*-universal.zip
       - uses: actions/upload-artifact@v4
         with:
           name: macos

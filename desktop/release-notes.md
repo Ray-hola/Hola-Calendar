@@ -13,7 +13,7 @@
    ```bash
    xattr -dr com.apple.quarantine /Applications/哗啦待办.app
    ```
-3. 需要 macOS 13 或更新版本，Apple 芯片和 Intel 机型都能用。
+3. 最低支持 macOS 13，Apple 芯片和 Intel 机型都有对应的代码。自动测试在 macOS 26 上运行，更老的系统没有实测。
 
 ## Windows
 1. 下载 `Hola-Desktop-Windows-0.2.0.zip`，**先解压**到一个固定位置（例如「文档」或 `D:\Apps`），再双击 `哗啦待办.exe`。直接在压缩包里双击时，Windows 会把它放进临时文件夹运行，这时网页链接和开机自启都不会生效。
