@@ -1,10 +1,11 @@
 name: Desktop apps
 
 # Builds and tests the macOS and Windows desktop apps on every change to
-# desktop/, and on a `desktop-v*` tag publishes both as one GitHub release.
+# desktop/. A `macos-v*` tag publishes the macOS app as its own pre-release and
+# a `windows-v*` tag does the same for Windows, so the two ship independently.
 on:
   push:
-    tags: ['desktop-v*']
+    tags: ['macos-v*', 'windows-v*']
   pull_request:
     paths: ['desktop/**', '.github/workflows/desktop.yml']
   workflow_dispatch:
@@ -15,6 +16,7 @@ permissions:
 jobs:
   macos:
     name: macOS app
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/macos-v')
     # Pinned: a new default image would change the compiler and SDK under the release.
     runs-on: macos-26
     defaults:
@@ -23,9 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Version matches the tag
-        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        if: startsWith(github.ref, 'refs/tags/macos-v')
         run: |
-          want="${GITHUB_REF_NAME#desktop-v}"
+          want="${GITHUB_REF_NAME#macos-v}"
           got="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
           [ "$want" = "$got" ] || { echo "tag says $want, Info.plist says $got"; exit 1; }
       - name: Unit tests
@@ -51,6 +53,7 @@ jobs:
 
   windows:
     name: Windows app
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/windows-v')
     runs-on: windows-latest
     defaults:
       run:
@@ -58,9 +61,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Version matches the tag
-        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        if: startsWith(github.ref, 'refs/tags/windows-v')
         run: |
-          $want = $env:GITHUB_REF_NAME -replace '^desktop-v', ''
+          $want = $env:GITHUB_REF_NAME -replace '^windows-v', ''
           $got = ([xml](Get-Content desktop\windows\Directory.Build.props)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
           if ($want -ne $got) { Write-Error "tag says $want, Directory.Build.props says $got"; exit 1 }
       - name: Unit tests
@@ -89,10 +92,10 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  release:
-    name: Publish the release
-    if: startsWith(github.ref, 'refs/tags/desktop-v')
-    needs: [macos, windows]
+  release-macos:
+    name: Publish the macOS release
+    if: startsWith(github.ref, 'refs/tags/macos-v')
+    needs: [macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -100,13 +103,41 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: macos
           path: dist
-          merge-multiple: true
       - name: Create the pre-release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ver="${GITHUB_REF_NAME#desktop-v}"
-          cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt && cd ..
+          ver="${GITHUB_REF_NAME#macos-v}"
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          { cat desktop/macos/release-notes.md
+            printf '\n[构建和测试记录](%s/%s/actions/runs/%s) · [来源提交](%s/%s/commit/%s)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"; } > notes.md
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --prerelease \
-            --title "哗啦待办 桌面 App $ver（macOS / Windows）" --notes-file desktop/release-notes.md
+            --title "哗啦待办 macOS 桌面伴侣 $ver" --notes-file notes.md
+
+  release-windows:
+    name: Publish the Windows release
+    if: startsWith(github.ref, 'refs/tags/windows-v')
+    needs: [windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+      - name: Create the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${GITHUB_REF_NAME#windows-v}"
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          { cat desktop/windows/release-notes.md
+            printf '\n[构建和测试记录](%s/%s/actions/runs/%s) · [来源提交](%s/%s/commit/%s)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"; } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --prerelease \
+            --title "哗啦待办 Windows 桌面伴侣 $ver" --notes-file notes.md
