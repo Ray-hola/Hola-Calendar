@@ -15,7 +15,7 @@
     <Company>Hola</Company>
     <Product>哗啦待办</Product>
     <!-- Same number as the macOS app; the release workflow checks both against the tag. -->
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <!-- HolaCore is compiled into each exe, so the app stays a single file. -->
     <HolaCore>$(MSBuildThisFileDirectory)src\HolaCore\</HolaCore>
   </PropertyGroup>
