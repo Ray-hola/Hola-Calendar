@@ -1220,7 +1220,8 @@ a.secondary-btn {
   box-shadow: none;
   background: var(--paper);
   border-right: 0;
-  padding: 22px 12px 16px 14px;
+  /* No padding below: the account row is the foot of the rail and brings its own. */
+  padding: 22px 12px 0 14px;
   transition: width var(--t) var(--ease-out), padding var(--t) var(--ease-out);
 }
 
@@ -1269,10 +1270,12 @@ a.secondary-btn {
   .sidebar.is-nav-narrow .sidebar-top { flex-direction: column-reverse; align-items: center; gap: 10px; }
   .sidebar.is-nav-narrow .brand { flex-direction: column; gap: 8px; padding-left: 0; padding-right: 0; }
   .sidebar.is-nav-narrow .brand-chat { margin: 0; }
-  .sidebar.is-nav-narrow .nav-brand-name,
-  .sidebar.is-nav-narrow .chevron { display: none; }
+  .sidebar.is-nav-narrow .nav-brand-name { display: none; }
+  /* With 今日专注 folded away the account row is what holds the foot of the rail. */
+  .sidebar.is-nav-narrow .workspace-slot { margin-top: auto; }
+  .sidebar.is-nav-collapsed .workspace-slot { flex-direction: column; gap: 2px; margin: auto 0 0; }
+  .sidebar.is-nav-collapsed .workspace-slot .workspace-switcher { flex: none; }
   .sidebar.is-nav-collapsed .workspace-name,
-  .sidebar.is-nav-collapsed .chevron,
   .sidebar.is-nav-collapsed .section-label,
   .sidebar.is-nav-collapsed .nav-item b,
   .sidebar.is-nav-collapsed .filter-link b { display: none; }
@@ -1342,11 +1345,6 @@ a.secondary-btn {
   letter-spacing: .12em;
   color: var(--faint);
   margin-bottom: 1px;
-}
-
-.chevron {
-  margin-left: auto;
-  color: var(--rail-muted);
 }
 
 .nav-list {
@@ -1452,32 +1450,64 @@ a.secondary-btn {
   display: none;
 }
 
-.chevron .icon {
-  stroke-width: 2;
-}
-
+/* The account is the foot of the rail: the avatar and name open the account
+   menu, the gear beside them opens 个人设置. It stays in view when a short
+   window makes the rail scroll. */
 .workspace-slot {
-  position: relative;
-  margin: 16px 0 18px;
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 -2px;
+  padding: 10px 0 12px;
+  border-top: 1px solid var(--line);
+  background: var(--paper);
 }
 
 .workspace-slot .workspace-switcher {
+  flex: 1;
+  min-width: 0;
   margin: 0;
+  padding: 6px 8px;
   cursor: pointer;
 }
 
-.workspace-switcher .chevron {
-  transition: transform var(--t) var(--ease);
-  color: var(--faint);
-}
-
-.workspace-switcher[aria-expanded="true"] .chevron {
-  transform: rotate(180deg);
+/* Beside the name only the name: which workspace this is reads from the breadcrumb. */
+.workspace-slot .workspace-switcher small {
+  display: none;
 }
 
 .workspace-switcher[aria-expanded="true"] {
   border-color: var(--accent);
   background: var(--rail-hover);
+}
+
+.account-gear {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--muted);
+  transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+}
+
+.account-gear .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.account-gear:hover,
+.account-gear.is-on {
+  color: var(--ink);
+  background: var(--rail-hover);
+}
+
+.account-gear.is-on {
+  color: var(--accent-dark);
 }
 
 .account-menu {
@@ -3720,6 +3750,19 @@ html:lang(en) .task-card .task-ddl {
 
 .project-fixed-row small {
   font-size: 12px;
+  color: var(--muted);
+}
+
+.project-fixed-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* A paused rule reads as set aside wherever it is listed. */
+.project-fixed-row.is-paused strong,
+.repeat-admin-item.is-paused strong {
   color: var(--muted);
 }
 
@@ -9844,7 +9887,7 @@ select:focus {
 @media (max-width: 1180px) {
   .sidebar {
     width: var(--main-navigation-width, 216px);
-    padding: 20px 10px 14px 12px;
+    padding: 20px 10px 0 12px;
   }
   /* The assistant keeps its glyph; 新建项目 lives on the projects page. */
   .top-actions .agent-top-btn {
@@ -9940,9 +9983,19 @@ select:focus {
     position: absolute;
     top: 6px;
     right: 12px;
+    bottom: auto;
     z-index: 30;
+    display: block;
     margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
   }
+  /* 个人设置 is the first row of the account menu here. */
+  .account-gear {
+    display: none;
+  }
+  .workspace-slot .workspace-switcher,
   .workspace-switcher {
     margin: 0;
     padding: 4px;
@@ -12320,24 +12373,31 @@ body.is-resizing-agent { user-select: none; }
 /* Roles differ in colour and emphasis, never in the height of peer actions. */
 #settingsView .primary-btn,
 #settingsView .secondary-btn,
-#settingsView .text-btn {
+#settingsView .text-btn,
+#personalView .primary-btn,
+#personalView .secondary-btn,
+#personalView .text-btn {
   height: 32px;
 }
 
-#settingsView .primary-btn {
+#settingsView .primary-btn,
+#personalView .primary-btn {
   box-shadow: none;
 }
 
-#settingsView .primary-btn::after {
+#settingsView .primary-btn::after,
+#personalView .primary-btn::after {
   display: none;
 }
 
-#settingsView .primary-btn:hover {
+#settingsView .primary-btn:hover,
+#personalView .primary-btn:hover {
   transform: none;
   box-shadow: none;
 }
 
-#settingsView .secondary-btn {
+#settingsView .secondary-btn,
+#personalView .secondary-btn {
   padding: 0 12px;
   border-color: var(--line-strong);
   border-radius: 8px;
@@ -12345,9 +12405,51 @@ body.is-resizing-agent { user-select: none; }
   box-shadow: none;
 }
 
-#settingsView .secondary-btn:hover {
+#settingsView .secondary-btn:hover,
+#personalView .secondary-btn:hover {
   transform: none;
   background: var(--surface-sunk);
+}
+
+/* 个人设置 is laid out as 系统设置 is, without the search box above its first group. */
+.personal-view .settings-main > .settings-group:first-child {
+  padding-top: 0;
+}
+
+.profile-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.profile-card .avatar.large {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  font-size: 20px;
+}
+
+.profile-card-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.profile-card-text strong {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 16px;
+  color: var(--ink);
+}
+
+.profile-card-sign {
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .text-btn {
@@ -16459,4 +16561,27 @@ body.is-resizing-agent { user-select: none; }
   [data-theme="tempo"] .nav-item.active .nav-text::after {
     animation: none;
   }
+}
+
+/* 27 · 浮层 — menus shown by floatOpen() (app.js) --------------------------------
+   A floating menu leaves the page's layers for the browser's top layer, so no
+   sticky bar, scrolling pane or clipped card can cover it. The :where() line
+   clears what browsers give a popover without outweighing any menu's own
+   rule. The fixed position and z-index serve browsers without the Popover
+   API, and sit last in the file so they hold over each menu's resting place. */
+:where(.is-floating[popover]) {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  overflow: visible;
+  width: auto;
+  height: auto;
+}
+
+.is-floating {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 400;
 }
