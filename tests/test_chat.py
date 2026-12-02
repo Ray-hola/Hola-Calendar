@@ -191,6 +191,43 @@ class ChatTests(unittest.TestCase):
         latest = [n for n in self.store.all('notifications') if n['to'] == 'superadmin'][-1]
         self.assertEqual(latest['channel'], 'general', '大厅的通知也带着自己的房间')
 
+    # ------------------------------------------------------- 项目外的人不被惊动
+    def test_everyone_in_a_project_room_stays_inside_the_project(self):
+        self.store.create_user('member2', 'password-long', False)
+        project = self.store.action(self.admin, 'project.create', {
+            'name': '保密项目', 'owner': 'superadmin', 'cycle': 'infinite'})
+        self.add_member(project)
+        self.store.action(self.admin, 'chat.send',
+                          {'body': '@所有人 报价先别外传', 'mentions': ['*'], 'channel': project['id']})
+        told = [n['to'] for n in self.store.all('notifications') if n.get('kind') == 'chat_mention']
+        self.assertEqual(told, ['member1'], '项目里的广播只到项目成员')
+        outside = [n for n in self.store.all('notifications') if n['to'] == 'member2']
+        self.assertFalse(any('保密项目' in n['body'] or '报价' in n['body'] for n in outside),
+                         '项目名和消息内容都不该出现在项目外的人面前')
+
+    def test_naming_an_outsider_in_a_project_room_tells_them_nothing(self):
+        self.store.create_user('member2', 'password-long', False)
+        project = self.store.action(self.admin, 'project.create', {
+            'name': '保密项目', 'owner': 'superadmin', 'cycle': 'infinite'})
+        self.add_member(project)
+        sent = self.store.action(self.admin, 'chat.send', {
+            'body': '@member1 @member2 报价先别外传', 'mentions': ['member1', 'member2'], 'channel': project['id']})
+        self.assertEqual(sent['mentions'], ['member1'], '进不了这个房间的人不算被提到')
+        self.assertEqual([n for n in self.store.all('notifications') if n['to'] == 'member2'], [])
+
+    def test_the_summary_only_counts_rooms_the_account_can_open(self):
+        self.store.create_user('member2', 'password-long', False)
+        project = self.store.action(self.admin, 'project.create', {
+            'name': '保密项目', 'owner': 'superadmin', 'cycle': 'infinite'})
+        self.add_member(project)
+        hall = self.store.action(self.member, 'chat.send', {'body': '大厅的话'})
+        room = self.store.action(self.admin, 'chat.send', {'body': '项目里的话', 'channel': project['id']})
+        outside = self.store.chat_summary(self.store.user('member2'))
+        self.assertEqual((outside['count'], outside['lastAt'], outside['lastBy']),
+                         (1, hall['createdAt'], 'member1'), '项目外的人看不到项目频道的条数、时间和发言人')
+        inside = self.store.chat_summary(self.member)
+        self.assertEqual((inside['count'], inside['lastAt'], inside['lastBy']), (2, room['createdAt'], 'superadmin'))
+
     # -------------------------------------------------------------- 分频道未读
     def test_unread_is_counted_per_room(self):
         self.store.action(self.member, 'chat.send', {'body': '大厅一条', 'channel': 'general'})

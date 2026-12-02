@@ -6275,7 +6275,6 @@ hydrateIcons();
 if(location.protocol==='file:'){showAuth()}else{refresh().catch(e=>toast(e.message||tr('连接工作台失败，请刷新重试')))}
 
 /* Embedded Agent UI: superadmin-managed OpenAI-compatible endpoint via server proxy. */
-const AGENT_CONFIG_KEY='work-calendar-agent-config-v1';
 const TRANSCRIBE_ENDPOINT='/api/transcribe';
 const OPENCODE_GO_ENDPOINT='https://opencode.ai/zen/go/v1/chat/completions';
 const OPENCODE_GO_MODELS=['glm-5.3-flash','glm-5.3','glm-5.2','glm-5.1','kimi-k3','kimi-k2.7-code','kimi-k2.6','longcat-2.0','deepseek-v4.1-flash','deepseek-v4-pro','deepseek-v4-flash','deepseek-v4-flash-vision-exp','mimo-v2.5','mimo-v2.5-pro','hy4-preview','hy3','grok-4.5'];
@@ -6296,10 +6295,6 @@ function agentResetUser(){
   for(const id of ['#agentMessages','#agentDraftCards']){const el=$(id);if(el)el.innerHTML=''}
   $('#agentPanel')?.classList.add('hidden');$('#agentDraftArea')?.classList.add('hidden');
 }
-function agentConfig(){
-  try{return JSON.parse(localStorage.getItem(AGENT_CONFIG_KEY)||'{}')}catch(_){return {}}
-}
-function saveAgentConfig(c){localStorage.setItem(AGENT_CONFIG_KEY,JSON.stringify(c||{}))}
 function renderAgentCapability(){
   const e=$('#agentCapability');if(!e)return;
   const c=S.agentCapabilities||{};
@@ -8086,7 +8081,11 @@ function chatMentionContext(input){
 }
 function chatMentionCandidates(query){
   const q=(query||'').toLowerCase();
-  const list=(S.users||[]).filter(u=>u.active&&u.id!==S.user?.id)
+  /* In a project's room only its own people can be reached; the server drops
+     anyone else from the message, so they are not offered either. */
+  const room=(S.projects||[]).find(p=>p.id===chatChannel);
+  const inRoom=u=>!room||u.admin||room.owner===u.id||room.creator===u.id||(room.members||{})[u.id]==='accepted';
+  const list=(S.users||[]).filter(u=>u.active&&u.id!==S.user?.id&&inRoom(u))
     .filter(u=>!q||(u.displayName||'').toLowerCase().includes(q)||u.id.toLowerCase().includes(q))
     .slice(0,6);
   /* 所有人 is a broadcast rather than an account, so it never comes from the

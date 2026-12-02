@@ -2234,6 +2234,7 @@ var HOLA_I18N_EN={
   '无权访问该文件':'You don’t have access to this file',
   '文件内容已丢失':'The file content is missing',
   '管理员账号不执行任务，临时任务请指派给成员':'Admin accounts don’t do tasks; assign ad-hoc tasks to members',
+  '管理员账号不执行任务，固定任务请安排给成员':'Admin accounts don’t do tasks; assign fixed tasks to members',
   '任务日期不能早于项目开始日期':'The task date can’t be before the project start date',
   '任务日期不能晚于项目截止日期':'The task date can’t be after the project deadline',
   '任务期限不能晚于项目截止日期':'The task deadline can’t be after the project deadline',
