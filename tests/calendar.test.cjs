@@ -588,9 +588,10 @@ test('workspace account menu lists the right entries per role and escapes names'
   a.run("S.user={id:'boss',admin:1,role:'superadmin',active:1};S.users=[{id:'boss',admin:1,role:'superadmin',active:1,displayName:'老板'},{id:'m1',admin:0,role:'member',active:1,displayName:'<img src=x>'},{id:'m2',admin:0,role:'member',active:0,displayName:'已停用'},{id:'m3',admin:0,role:'member',active:1,displayName:'别处登录'}]");
   a.run('renderAccountMenu()');
   const admin = elements['#accountMenu'].innerHTML;
+  assert.ok(admin.includes('data-action="personal"') && admin.includes('个人设置'), '个人设置是第一项');
   assert.ok(admin.includes('账户管理'), 'superadmin 应看到账户管理入口');
-  assert.ok(admin.includes('我的资料'), '应包含我的资料');
-  assert.ok(admin.includes('修改密码'), '应包含修改密码');
+  assert.ok(admin.includes('data-action="settings"'), '管理员可从菜单进系统设置');
+  assert.ok(!admin.includes('修改密码') && !admin.includes('data-action="profile"'), '资料、密码都在个人设置里，菜单不再重复');
   assert.ok(admin.includes('退出登录'), '应包含退出登录');
   assert.ok(admin.includes('切换账户'), '应列出其他账户');
   assert.ok(admin.includes('&lt;img src=x&gt;'), '中文名称必须被转义');
@@ -606,8 +607,8 @@ test('workspace account menu lists the right entries per role and escapes names'
 
   a.run("S.user={id:'m1',admin:0,role:'member',active:1};renderAccountMenu()");
   const member = elements['#accountMenu'].innerHTML;
-  assert.ok(!member.includes('账户管理'), '普通成员不应看到账户管理');
-  assert.ok(member.includes('我的资料'), '成员仍可编辑自己的资料');
+  assert.ok(!member.includes('账户管理') && !member.includes('系统设置'), '普通成员不应看到账户管理和系统设置');
+  assert.ok(member.includes('data-action="personal"'), '成员从这里进自己的个人设置');
 });
 
 /* The assistant used to end its whole run the moment one action was refused,
@@ -3894,25 +3895,40 @@ test('the account menu offers both languages and marks the current one', () => {
   assert.match(source, /menu\.innerHTML=`\$\{head\}\$\{mine\}\$\{switchGroup\}\$\{foot\}`/, 'the account menu has no switches (#123)');
 });
 
-test('系统设置 is for everyone: members get 个人偏好 with language and look, and no admin rows (#123)', () => {
+test('个人设置 is each person’s own page beside their name; 系统设置 is for admins', () => {
   const html = fs.readFileSync(path.join(__dirname, '../index.html'), 'utf8');
-  assert.match(html, /<button class="nav-item" data-view="settings">/, 'the nav item is not admin-only');
-  assert.match(html, /id="settings-personal"[^>]*>[\s\S]*?data-setting="language" data-role="self"[\s\S]*?data-setting="myAppearance" data-role="self"/);
-  const a = app(), rows = [], els = {};
-  const node = (extra = {}) => ({innerHTML: '', dataset: {}, classList: {on: new Set(), toggle(c, v) {
+  assert.match(html, /<button class="nav-item admin-only-nav hidden" data-view="settings">/, '系统设置 is an admin page');
+  assert.doesNotMatch(html, /id="settings-personal"/, 'and carries nothing personal');
+  assert.match(html, /<section id="personalView" class="view settings-view personal-view">/);
+  assert.match(html, /id="personal-profile"[\s\S]*?id="profileSetting"[\s\S]*?id="personal-look"[\s\S]*?data-setting="language"[\s\S]*?data-setting="myAppearance"[\s\S]*?id="personal-account"[\s\S]*?data-personal-go="password"[\s\S]*?data-personal-go="desktop"[\s\S]*?id="personalLogoutBtn"/);
+  /* The account is the foot of the rail: avatar and name, then the gear. */
+  const slot = html.indexOf('class="workspace-slot"');
+  assert.ok(html.indexOf('class="sidebar-footer"') < slot && slot < html.indexOf('</aside>'));
+  assert.match(html.slice(slot), /^class="workspace-slot"><div class="workspace-switcher" id="workspaceSwitcher"[\s\S]*?<\/div><button class="account-gear" type="button" id="personalSettingsBtn" title="个人设置" aria-label="个人设置">/);
+  const a = app(), els = {};
+  const node = (extra = {}) => ({innerHTML: '', textContent: '', dataset: {}, classList: {on: new Set(), toggle(c, v) {
     v ? this.on.add(c) : this.on.delete(c);
   }, contains(c) {
     return this.on.has(c);
   }}, querySelector: () => null, querySelectorAll: () => [], ...extra});
-  for (const [setting, role] of [['language', 'self'], ['myAppearance', 'self'], ['rules', 'superadmin'], ['week', 'admin'], ['theme', 'admin']]) rows.push(node({dataset: {setting, role}}));
-  a.context.document = {querySelector: s => els[s] || (els[s] = node()), querySelectorAll: s => (s === '#settingsView .setting-row' ? rows : [])};
-  a.run("S.user={id:'m1',admin:0,role:'member'};S.users=[];renderSettings();renderAccountMenu()");
-  assert.deepEqual(rows.filter(r => !r.classList.on.has('is-forbidden')).map(r => r.dataset.setting), ['language', 'myAppearance']);
+  a.context.document = {querySelector: s => els[s] || (els[s] = node()), querySelectorAll: () => []};
+  a.run("S.user={id:'m1',admin:0,role:'member'};S.users=[{id:'m1',active:1,displayName:'林默',nickname:'小林',signature:'<b>先做重要的</b>'}];renderPersonalView();renderAccountMenu()");
+  assert.equal(els['#personalEyebrow'].textContent, 'm1 · 普通用户');
+  const card = els['#profileSetting'].innerHTML;
+  assert.ok(card.includes('林默') && card.includes('小林') && card.includes('&lt;b&gt;先做重要的&lt;/b&gt;') && !card.includes('<b>'));
+  assert.match(card, /id="editOwnProfile">编辑资料</);
+  assert.equal(typeof els['#editOwnProfile'].onclick, 'function', '资料 is edited with the profile dialog the rest of the app uses');
   assert.match(els['#languageSetting'].innerHTML, /data-lang="en"/);
   assert.match(els['#myAppearanceSetting'].innerHTML, /data-appearance=""[^>]*>跟随团队/);
-  assert.match(els['#accountMenu'].innerHTML, /data-action="settings"/, 'members open 系统设置 from the account menu too');
-  assert.doesNotMatch(els['#accountMenu'].innerHTML, /language-option|data-appearance/);
-  assert.match(source, /if\(view==='accounts'&&!S\.user\?\.admin\)\{view='calendar'\}/, 'only 账户管理 stays admin-only');
+  const menu = els['#accountMenu'].innerHTML;
+  assert.match(menu, /data-action="personal"/);
+  assert.doesNotMatch(menu, /data-action="settings"|data-action="accounts"/, 'members have no 系统设置 or 账户管理');
+  assert.doesNotMatch(menu, /language-option|data-appearance/, 'the account menu has no switches (#123)');
+  assert.match(source, /if\(view==='settings'&&!S\.user\?\.admin\)view='personal'/, 'a member sent to 系统设置 lands on their own page');
+  assert.match(source, /if\(view==='accounts'&&!S\.user\?\.admin\)\{view='calendar'\}/);
+  assert.match(source, /row\.dataset\.role==='superadmin'\?!superadmin:!admin/, '系统设置 rows are for admins, some for superadmin only');
+  /* Both settings pages share one nav, one section tracker. */
+  assert.deepEqual(a.json('Object.keys(SETTINGS_NAVS)'), ['settings', 'personal']);
 });
 
 test('the account’s saved language wins over the browser unless ?lang= is set', () => {
@@ -4863,6 +4879,147 @@ test('连接桌面 App hands this server’s own address to the desktop app as a
   const a = app();
   assert.equal(a.run("desktopConnectLink('https://work.example.com')"), 'hola://connect?server=https%3A%2F%2Fwork.example.com');
   assert.equal(a.run("desktopConnectLink('http://192.168.1.8:4173')"), 'hola://connect?server=http%3A%2F%2F192.168.1.8%3A4173');
-  assert.match(source, /row\('desktop',tr\('连接桌面 App'\)/, 'every account sees it, not only admins');
-  assert.match(source, /action==='desktop'\)connectDesktopApp\(\)/);
+  const html = fs.readFileSync(path.join(__dirname, '../index.html'), 'utf8');
+  assert.match(html, /id="personalView"[\s\S]*?data-personal-go="desktop"/, 'every account has it in 个人设置, not only admins');
+  assert.match(source, /\(\{password:changeOwnPassword,desktop:connectDesktopApp\}\)\[row\.dataset\.personalGo\]\?\.\(\)/);
+});
+
+function accountLookHarness(stored = {}) {
+  const h = appearanceHarness(stored), calls = [];
+  h.a.context.fetch = (url, options) => {
+    calls.push(JSON.parse(options.body));
+    return Promise.resolve({ok: true, status: 200, text: async () => '{}'});
+  };
+  return {...h, calls};
+}
+
+test('one’s own look belongs to the account: saved with profile.prefs and never passed on to the next account on the same browser', async () => {
+  const h = accountLookHarness();
+  h.a.run("S={user:{id:'u1'},prefs:{},appearance:{theme:'anthropic',palette:'moss'}};syncAccountAppearance()");
+  assert.deepEqual(h.a.json('currentAppearance()'), {theme: 'anthropic', palette: 'moss'}, 'an account that never chose follows the team');
+  h.a.run("setAppearanceOverride({theme:'tempo',palette:'amber'})");
+  assert.deepEqual(JSON.parse(h.stored['hola-appearance']), {theme: 'tempo', palette: 'amber', user: 'u1'}, 'the mirror says whose choice it is');
+  await h.a.run('appearanceQueue');
+  assert.deepEqual(h.calls.map(c => [c.action, c.data]), [['profile.prefs', {appearance: {theme: 'tempo', palette: 'amber'}}]]);
+  assert.deepEqual(h.a.json('S.prefs.appearance'), {theme: 'tempo', palette: 'amber'});
+  // Someone else signs in on the same browser: the first account's look is not theirs.
+  h.a.run("S={user:{id:'u2'},prefs:{},appearance:{theme:'anthropic',palette:'moss'}};syncAccountAppearance()");
+  assert.deepEqual(h.a.json('currentAppearance()'), {theme: 'anthropic', palette: 'moss'});
+  assert.equal(h.stored['hola-appearance'], undefined, 'and the mirror left by the other account goes');
+  assert.equal(h.calls.length, 1, 'nothing is saved for the second account');
+  // The first account, on this or any other browser, gets its own choice back from the server.
+  h.a.run("S={user:{id:'u1'},prefs:{appearance:{theme:'tempo',palette:'amber'}},appearance:{theme:'anthropic',palette:'moss'}};syncAccountAppearance()");
+  assert.deepEqual(h.a.json('currentAppearance()'), {theme: 'tempo', palette: 'amber'});
+  assert.equal(JSON.parse(h.stored['hola-appearance']).user, 'u1');
+  // 跟随团队 is a choice as well, and it is saved.
+  h.a.run('setAppearanceOverride(null)');
+  await h.a.run('appearanceQueue');
+  assert.deepEqual(h.calls.at(-1), {action: 'profile.prefs', data: {appearance: null}});
+  assert.deepEqual(h.a.json('currentAppearance()'), {theme: 'anthropic', palette: 'moss'});
+  assert.equal(h.stored['hola-appearance'], undefined);
+  assert.match(source, /S=next;syncAccountAppearance\(\)/, 'every state that arrives is checked against the account');
+  // Signing out takes the look along: the login screen is the team's again.
+  h.a.run("setAppearanceOverride({theme:'tempo',palette:'paper'})");
+  await h.a.run('appearanceQueue');
+  assert.deepEqual(h.a.json('leaveAccountAppearance()'), {theme: 'anthropic', palette: 'moss'});
+  assert.equal(h.stored['hola-appearance'], undefined);
+  assert.deepEqual(h.a.json('S.prefs.appearance'), {theme: 'tempo', palette: 'paper'}, 'the account keeps its choice for the next sign-in');
+  assert.match(source, /await api\('\/api\/logout',\{\}\)\}catch\(_\)\{\}\n\s*leaveAccountAppearance\(\);/);
+});
+
+test('a look picked before choices lived on accounts is taken over once by the account that signs in', async () => {
+  const h = accountLookHarness({'hola-appearance': JSON.stringify({theme: 'tempo', palette: 'phosphor'})});
+  h.a.run("S={user:{id:'u1'},prefs:{},appearance:{theme:'anthropic',palette:'default'}};syncAccountAppearance()");
+  await h.a.run('appearanceQueue');
+  assert.deepEqual(h.calls.map(c => c.data), [{appearance: {theme: 'tempo', palette: 'phosphor'}}]);
+  assert.deepEqual(JSON.parse(h.stored['hola-appearance']), {theme: 'tempo', palette: 'phosphor', user: 'u1'});
+  assert.deepEqual(h.a.json('currentAppearance()'), {theme: 'tempo', palette: 'phosphor'});
+  h.a.run('syncAccountAppearance()');
+  await h.a.run('appearanceQueue');
+  assert.equal(h.calls.length, 1, 'once');
+  // A server that sends no prefs (an older one) changes nothing here.
+  const old = accountLookHarness({'hola-appearance': JSON.stringify({theme: 'tempo', palette: 'amber'})});
+  old.a.run("S={user:{id:'u1'},appearance:{theme:'anthropic',palette:'default'}};syncAccountAppearance()");
+  assert.deepEqual(old.a.json('currentAppearance()'), {theme: 'tempo', palette: 'amber'});
+  assert.equal(old.calls.length, 0);
+});
+
+test('floating menus leave the page for the top layer, open on the side with room and stay inside the window', () => {
+  const css = fs.readFileSync(path.join(__dirname, '../styles.css'), 'utf8');
+  assert.match(css, /:where\(\.is-floating\[popover\]\) \{[^}]*border: 0;[^}]*padding: 0;[^}]*overflow: visible;/, 'what browsers give a popover is cleared without outweighing a menu’s own rule');
+  assert.match(css, /\n\.is-floating \{\s*position: fixed;\s*inset: auto;\s*margin: 0;\s*z-index: 400;\s*\}/);
+  const a = app();
+  assert.equal(a.run('floatOpen({style:{}},{getBoundingClientRect(){}})'), false, 'no window, nothing to place against');
+  a.context.window = {innerWidth: 1000, innerHeight: 600};
+  const calls = [];
+  const panel = {style: {}, dataset: {}, offsetWidth: 160, offsetHeight: 200, scrollTop: 0,
+    classList: {list: new Set(), add(c) { this.list.add(c); }, remove(c) { this.list.delete(c); }},
+    setAttribute(k, v) { calls.push(`set ${k}=${v}`); }, removeAttribute(k) { calls.push(`remove ${k}`); },
+    showPopover() { calls.push('show'); }, hidePopover() { calls.push('hide'); }, matches: () => true};
+  let rect = {left: 800, right: 900, top: 100, bottom: 130, width: 100, height: 30};
+  a.context.panel = panel;
+  a.context.anchor = {getBoundingClientRect: () => rect};
+  assert.equal(a.run("floatOpen(panel,anchor,{align:'end'})"), true);
+  assert.deepEqual(calls, ['set popover=manual', 'show'], 'shown in the top layer');
+  assert.ok(panel.classList.list.has('is-floating'));
+  assert.deepEqual([panel.style.position, panel.style.left, panel.style.top, panel.dataset.floatSide], ['fixed', '740px', '136px', 'bottom'], 'under its button, right edges in line');
+  rect = {left: 800, right: 900, top: 500, bottom: 530, width: 100, height: 30};
+  a.run('floatReflow()');
+  assert.deepEqual([panel.style.top, panel.dataset.floatSide], ['294px', 'top'], 'no room below: it opens upward');
+  rect = {left: 10, right: 60, top: 100, bottom: 130, width: 50, height: 30};
+  a.run('floatReflow()');
+  assert.equal(panel.style.left, '8px', 'never past the window’s edge');
+  panel.offsetHeight = 900;
+  a.run('floatReflow()');
+  assert.deepEqual([panel.style.maxHeight, panel.style.overflowY], ['456px', 'auto'], 'taller than the room: it scrolls inside itself');
+  a.run('floatClose(panel)');
+  assert.deepEqual(calls.slice(2), ['hide', 'remove popover']);
+  assert.ok(!panel.classList.list.has('is-floating'));
+  assert.deepEqual([panel.style.position, panel.style.left, panel.style.top, panel.style.maxHeight], ['', '', '', ''], 'closed, it is back where the stylesheet has it');
+  assert.equal('floatSide' in panel.dataset, false);
+  /* Every menu that drops out of a button is placed by the same helper. */
+  for (const use of [/floatOpen\(menu,anchor,\{align:'start',gap:8,width:\(\)=>300\}\)/, /floatOpen\(menu,\$\('#agentModelChip'\),/,
+    /floatOpen\(menu,\$\('#chatForm'\),/, /floatOpen\(panel,summary,\{align:'end',onLost:/]) assert.match(source, use);
+  assert.match(source, /const MENU_DETAILS='details\.space-more,details\.space-file-create';/);
+});
+
+test('a fixed-task rule is edited in the form that publishes it, from wherever the rule is listed', () => {
+  const a = app(), opened = [];
+  a.run("S.user={id:'boss',admin:1};S.projects=[];S.users=[]");
+  const active = a.run("repeatActionsHTML({id:'r1',projectId:null,active:true})");
+  assert.match(active, /class="ghost-btn edit-repeat" data-id="r1">编辑</);
+  assert.match(active, /repeat-project[^>]*>挂载到项目</);
+  assert.match(active, /skip-repeat/);
+  assert.match(active, /toggle-repeat[^>]*>暂停</);
+  const paused = a.run("repeatActionsHTML({id:'r1',projectId:'p1',active:false},{project:false})");
+  assert.doesNotMatch(paused, /skip-repeat|repeat-project/, 'a paused rule has no day to skip; the project space does not move rules');
+  assert.match(paused, /toggle-repeat[^>]*>启用</);
+  /* A draft of the edit form reopens on its rule, and only while the rule exists. */
+  a.context.opened = opened;
+  a.run("S.repeats=[{id:'r1'}];fixedTask=id=>opened.push(id??null)");
+  a.run("DRAFT_OPENERS.fixedTask(null);DRAFT_OPENERS.fixedTask('r1');DRAFT_OPENERS.fixedTask('gone')");
+  assert.deepEqual(opened, [null, 'r1']);
+  assert.match(source, /reopen:r\?\['fixedTask',r\.id\]:\['fixedTask'\],submit:\[r\?'repeat\.update':'repeat\.create'\]/);
+  assert.match(source, /if\(r\)\{await act\('repeat\.update',\{id:r\.id,\.\.\.data\},\{quiet:true\}\)/, 'the same fields go to repeat.update');
+  assert.match(source, /const editing=typeof repeatId==='string'&&Boolean\(repeatId\);/, 'as a click handler it opens the empty form');
+  /* The rule is reachable from its list, its project and any one occurrence. */
+  assert.match(source, /<div class="repeat-admin-actions">\$\{repeatActionsHTML\(r\)\}<\/div>/);
+  assert.match(source, /<span class="project-fixed-actions">\$\{repeatActionsHTML\(r,\{project:false\}\)\}<\/span>/);
+  assert.match(source, /\$\('#editRepeatRule'\)\?\.addEventListener\('click',\(\)=>\{closeDrawer\(\);fixedTask\(rule\.id\)\}\)/);
+  assert.match(source, /escapeHTML\(\(r\.assignees\|\|\[\]\)\.map\(nameOf\)\.join\('、'\)\)\}<\/span><small>\$\{state\}/, 'people are listed by name, not by account id');
+});
+
+test('ticked choices are part of a draft: a change inside [data-draft-extra] saves them', async () => {
+  const h = draftHarness(), picked = ['test001'];
+  h.a.context.picked = picked;
+  h.a.run("draftForm('repeat.edit:r1',{title:'编辑固定安排',label:'晨会',reopen:['fixedTask','r1'],submit:['repeat.update'],extra:()=>({_users:JSON.stringify(picked)})})");
+  picked.push('test002');
+  h.state.listener({target: {closest: s => (s === '[data-draft-extra]' ? {} : null)}});
+  await h.state.timer();
+  const saved = h.calls.find(c => c.action === 'formdraft.save');
+  assert.equal(saved.data.fields._users, '["test001","test002"]');
+  assert.deepEqual(saved.data.reopen, {fn: 'fixedTask', args: ['r1']});
+  h.state.timer = null;
+  h.state.listener({target: {closest: () => null}});
+  assert.equal(h.state.timer, null, 'a click elsewhere in the form saves nothing');
 });

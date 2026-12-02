@@ -367,6 +367,10 @@ class Store:
         # Interface language, a per-account preference: 'zh' (the default) or 'en'.
         if 'lang' not in columns:
             self.db.execute('ALTER TABLE users ADD COLUMN lang TEXT')
+        # 个人设置: what one account chose for itself (JSON), so it follows the
+        # account to every browser.  Empty until the holder picks something.
+        if 'prefs' not in columns:
+            self.db.execute('ALTER TABLE users ADD COLUMN prefs TEXT')
         self.db.execute('CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires TEXT NOT NULL)')
         self.db.execute('CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, ran_at TEXT NOT NULL)')
         for table in TABLES:
@@ -2931,6 +2935,28 @@ class Store:
             palette=THEMES[theme][0]
         return {'theme':theme,'palette':palette}
 
+    def _stored_prefs(self, user_id):
+        row=self.db.execute('SELECT prefs FROM users WHERE id=?',(user_id,)).fetchone()
+        try:
+            stored=json.loads(row['prefs']) if row and row['prefs'] else {}
+        except (TypeError,ValueError):
+            stored={}
+        return stored if isinstance(stored,dict) else {}
+
+    def prefs(self, user_id):
+        """个人设置 of one account, sent only to its holder.  ``appearance`` is
+        absent until they choose: a theme and palette of their own, or None
+        once they chose to follow the team.  A stored value the page no longer
+        knows counts as following the team."""
+        stored=self._stored_prefs(user_id)
+        result={}
+        if 'appearance' in stored:
+            value=stored['appearance'] if isinstance(stored['appearance'],dict) else {}
+            theme,palette=value.get('theme'),value.get('palette')
+            known=isinstance(theme,str) and theme in THEMES and isinstance(palette,str) and palette in THEMES[theme]
+            result['appearance']={'theme':theme,'palette':palette} if known else None
+        return result
+
     def load_window(self, p):
         """The days a project's 人力 numbers cover: its own period, or for a
         project without an end the last week and the coming one, so an
@@ -3046,6 +3072,7 @@ class Store:
                 'weekStart':self.week_start(),
                 'repeatStacking':self.repeat_stacking(),
                 'appearance':self.appearance(),
+                'prefs':self.prefs(user['id']),
                 'projects':projects,
                 'folders':folders,
                 'fileArchives':file_archives,
@@ -3795,6 +3822,23 @@ class Store:
             with self.lock,self.db:
                 self.db.execute('UPDATE users SET lang=? WHERE id=?',(lang,owner))
             return {'id':owner,'lang':lang}
+        if action=='profile.prefs':
+            # 个人设置: anyone may choose how their own pages look.  The choice
+            # belongs to the account, so it follows them to every browser and
+            # never lands on another account signing in on the same one.
+            if 'appearance' not in d:raise Problem(400,'没有可保存的个人设置')
+            look=d['appearance']
+            if look is not None:
+                theme,palette=(look.get('theme'),look.get('palette')) if isinstance(look,dict) else (None,None)
+                if not isinstance(theme,str) or not isinstance(palette,str) or theme not in THEMES or palette not in THEMES[theme]:
+                    raise Problem(400,'主题或配色无效')
+                look={'theme':theme,'palette':palette}
+            owner=user.get('id')
+            with self.lock,self.db:
+                stored=self._stored_prefs(owner)
+                stored['appearance']=look
+                self.db.execute('UPDATE users SET prefs=? WHERE id=?',(json.dumps(stored,ensure_ascii=False),owner))
+            return self.prefs(owner)
         if action=='account.create':
             # Only the superadmin group manages accounts and roles.
             self.superadmin(user)
@@ -4505,13 +4549,20 @@ class Store:
             return r
         if action=='repeat.toggle':
             self.admin(user);r=self.get('repeats',d['id']);r['active']=bool(d['active']);self.put('repeats',r)
+            # A paused rule leaves the calendar from tomorrow; resuming puts it back.
+            self.sync_repeat(r)
             for a in r['assignees']:self.notify(a,'固定安排调整',f'「{r["name"]}」已'+('启用' if r['active'] else '暂停')+'。','repeat',r['id'])
-            return
+            return r
         if action in ('repeat.update','repeat.skip','repeat.exception'):
             self.admin(user);r=self.get('repeats',d.get('id') or d.get('repeatId'))
             if action=='repeat.update':
+                watched=('name','desc','priority','active','time','duration','frequency','every','monthDay','span',
+                         'weekdays','specificDates','skipDates','start','end','assignees')
+                before=json.loads(json.dumps({key:r.get(key) for key in watched}))
                 for key in ('name','desc','priority','active','time','frequency','every','monthDay','span'):
-                    if key in d:r[key]=valid_clock(d[key]) if key=='time' else d[key]
+                    if key in d:r[key]=valid_clock(d[key]) if key=='time' else bool(d[key]) if key=='active' else d[key]
+                if 'desc' in d:r['desc']=str(d.get('desc') or '')
+                if 'duration' in d:r['duration']=duration(d['duration'])
                 if 'name' in r:r['name']=required(r,'name')
                 if r.get('priority','P1') not in ('P0','P1','P2'):raise Problem(400,'优先级无效')
                 if r.get('frequency') not in ('daily','weekly','workdays','custom','dates','specific','monthly'):raise Problem(400,'重复周期无效')
@@ -4540,6 +4591,24 @@ class Store:
                 if 'start' in d:r['start']=valid_date(d['start'])
                 if 'end' in d:r['end']=valid_date(d['end']) if d.get('end') else None
                 if r.get('end') and r['end']<r.get('start',''):raise Problem(400,'结束日期不能早于开始日期')
+                if 'skipDates' in d or 'excludedDates' in d:
+                    vals=d.get('skipDates',d.get('excludedDates')) or []
+                    if not isinstance(vals,list):vals=[vals]
+                    r['skipDates']=sorted(set(valid_date(x) for x in vals))
+                if 'assignees' in d:
+                    # Who receives it is part of the rule: the same people a new
+                    # rule may name, and inside a project only its members.
+                    people=d.get('assignees') or []
+                    if not isinstance(people,list) or not people:raise Problem(400,'请选择接收固定安排的成员')
+                    people=list(dict.fromkeys(str(a) for a in people))
+                    for a in people:self.user(a)
+                    stays=r.get('projectId') if 'projectId' not in d else (d['projectId'] or None)
+                    if stays and stays==r.get('projectId'):
+                        home=self.get('projects',stays)
+                        for a in people:
+                            blocked=home.get('status')=='active' and a not in r['assignees'] and self.member_gate(home,a)
+                            if blocked:raise Problem(400,blocked)
+                    r['assignees']=people
                 moved=None
                 if 'projectId' in d and (d['projectId'] or None)!=r.get('projectId'):
                     # Attach, move or detach: from today on the occurrences
@@ -4558,10 +4627,17 @@ class Store:
                     moved=(old_pid,target)
                 self.put('repeats',r)
                 if moved and moved[1]:self.trim_project_repeats(moved[1],'项目周期已调整')
-                self.materialize(now().date(), repeat_end())
+                # What the rule already put on the calendar follows the edit.
+                self.sync_repeat(r)
                 if moved:
                     where=f'挂到项目「{moved[1]["name"]}」' if moved[1] else '移出项目，不再归属任何项目'
                     for a in r['assignees']:self.notify(a,'固定安排调整',f'「{r["name"]}」已{where}，从今天起生效。','repeat',r['id'])
+                if any(before[key]!=r.get(key) for key in watched):
+                    for a in before['assignees'] or []:
+                        if a not in r['assignees'] and self.db.execute('SELECT 1 FROM users WHERE id=?',(a,)).fetchone():
+                            self.notify(a,'固定安排调整',f'「{r["name"]}」不再安排给你，尚未开始的安排已取消。','repeat',r['id'])
+                    for a in r['assignees']:
+                        self.notify(a,'固定安排调整',f'「{r["name"]}」的安排已调整，尚未开始的部分按新的安排执行。','repeat',r['id'])
                 return r
             day=valid_date(d.get('date') or d.get('day'))
             skip=bool(d.get('skip',True));dates=set(r.get('skipDates',[]))
@@ -4807,46 +4883,91 @@ class Store:
             self.admin(user);return self.schedule()
         raise Problem(404,'未知操作')
 
-    def materialize(self, start, end):
-        # Never materialize occurrences outside the product date horizon, even
-        # when an internal caller supplies a wider preview window.
+    def _repeat_slots(self, r, start, end):
+        """Every (day, assignee, deadline, span) the rule `r` covers between two
+        dates.  materialize() puts them on the calendar and sync_repeat()
+        compares them with what is already there, so both read one rule."""
+        # Never reach outside the product date horizon, even when an internal
+        # caller supplies a wider preview window.
         end=min(end, calendar_end())
-        if start > end:
+        if start > end or not r['active']:
             return
+        project=None
+        if r.get('projectId'):
+            project=next((x for x in self.all('projects') if x['id']==r['projectId']),None)
+            if not project or project.get('status')!='active':return
+        base=date.fromisoformat(r['start']);last=date.fromisoformat(r['end']) if r['end'] else end
+        day=max(base,start)
+        if project:
+            if project.get('end'):last=min(last,date.fromisoformat(project['end']))
+            if project.get('start'):day=max(day,date.fromisoformat(project['start']))
+        while day<=min(last,end):
+            delta=(day-base).days;freq=r['frequency'];weekdays=r.get('weekdays') or []
+            specific=set(r.get('specificDates',r.get('dates',[])) or [])
+            every=max(1,int(r.get('every',1) or 1))
+            month_day=int(r.get('monthDay',1) or 1)
+            weekly_hit=(day.weekday() in weekdays) if weekdays else (day.weekday()==base.weekday())
+            match=(freq=='daily' or
+                   (freq=='weekly' and weekly_hit and (delta//7)%every==0) or
+                   (freq=='workdays' and day.weekday()<5) or
+                   (freq=='custom' and delta%every==0) or
+                   (freq=='monthly' and day.day==min(month_day,calendar.monthrange(day.year,day.month)[1])) or
+                   (freq in ('dates','specific') and day.isoformat() in specific))
+            if day.isoformat() in set(r.get('skipDates',r.get('excludedDates',[])) or []): match=False
+            if match:
+                span=max(1,int(r.get('span',1) or 1))
+                deadline=(day+timedelta(days=span-1)).isoformat() if span>1 else None
+                for user in r['assignees']:
+                    if project and self.member_gate(project,user):continue
+                    yield day.isoformat(),user,deadline,span
+            day+=timedelta(days=1)
+
+    @staticmethod
+    def _repeat_task(r, day, user, deadline, span):
+        """One occurrence of rule `r` as the task it is on the calendar."""
+        return {'id':f'repeat:{r["id"]}:{user}:{day}','repeatId':r['id'],'repeatDate':day,'name':r['name'],'desc':r['desc'],'priority':r['priority'],'duration':r['duration'],'date':day,'time':r['time'],'deadline':deadline,'span':span,'projectId':r.get('projectId'),'assignee':user,'status':'todo','fixed':True,'type':'固定安排','createdAt':timestamp()}
+
+    def materialize(self, start, end):
         existing={t['id'] for t in self.all('tasks')}
         for r in self.all('repeats'):
-            if not r['active']:continue
-            project=None
-            if r.get('projectId'):
-                project=next((x for x in self.all('projects') if x['id']==r['projectId']),None)
-                if not project or project.get('status')!='active':continue
-            base=date.fromisoformat(r['start']);last=date.fromisoformat(r['end']) if r['end'] else end
-            day=max(base,start)
-            if project:
-                if project.get('end'):last=min(last,date.fromisoformat(project['end']))
-                if project.get('start'):day=max(day,date.fromisoformat(project['start']))
-            while day<=min(last,end):
-                delta=(day-base).days;freq=r['frequency'];weekdays=r.get('weekdays') or []
-                specific=set(r.get('specificDates',r.get('dates',[])) or [])
-                every=max(1,int(r.get('every',1) or 1))
-                month_day=int(r.get('monthDay',1) or 1)
-                weekly_hit=(day.weekday() in weekdays) if weekdays else (day.weekday()==base.weekday())
-                match=(freq=='daily' or
-                       (freq=='weekly' and weekly_hit and (delta//7)%every==0) or
-                       (freq=='workdays' and day.weekday()<5) or
-                       (freq=='custom' and delta%every==0) or
-                       (freq=='monthly' and day.day==min(month_day,calendar.monthrange(day.year,day.month)[1])) or
-                       (freq in ('dates','specific') and day.isoformat() in specific))
-                if day.isoformat() in set(r.get('skipDates',r.get('excludedDates',[])) or []): match=False
-                if match:
-                    span=max(1,int(r.get('span',1) or 1))
-                    deadline=(day+timedelta(days=span-1)).isoformat() if span>1 else None
-                    for user in r['assignees']:
-                        id=f'repeat:{r["id"]}:{user}:{day.isoformat()}'
-                        if project and self.member_gate(project,user):continue
-                        if id not in existing:
-                            self.put('tasks',{'id':id,'repeatId':r['id'],'repeatDate':day.isoformat(),'name':r['name'],'desc':r['desc'],'priority':r['priority'],'duration':r['duration'],'date':day.isoformat(),'time':r['time'],'deadline':deadline,'span':span,'projectId':r.get('projectId'),'assignee':user,'status':'todo','fixed':True,'type':'固定安排','createdAt':timestamp()});existing.add(id)
-                day+=timedelta(days=1)
+            for day,user,deadline,span in self._repeat_slots(r,start,end):
+                task=self._repeat_task(r,day,user,deadline,span)
+                if task['id'] not in existing:
+                    self.put('tasks',task);existing.add(task['id'])
+
+    def sync_repeat(self, r):
+        """Make what a rule already put on the calendar agree with it again
+        after the rule was edited, paused or resumed.
+
+        Only occurrences nobody has touched follow: still 待开始 on their own
+        day, with nothing logged and no change waiting for approval.  From
+        today their name, time, length and project are the rule's; from
+        tomorrow the ones it no longer covers are taken off; materialize()
+        then adds the ones it newly covers.  Anything started, finished,
+        deferred or skipped stays exactly as it was."""
+        today=now().date();first=today.isoformat();horizon=repeat_end()
+        slots={(day,user):(deadline,span) for day,user,deadline,span in self._repeat_slots(r,today,horizon)}
+        touched={l.get('taskId') for l in self.all('logs')}|{e.get('taskId') for e in self.all('edit_requests')}
+        removed=set()
+        for task in self.all('tasks'):
+            if task.get('repeatId')!=r['id'] or task.get('status')!='todo' or task['date']<first:continue
+            if task['id']!=f'repeat:{r["id"]}:{task.get("assignee")}:{task["date"]}' or task['id'] in touched:continue
+            slot=slots.get((task['date'],task['assignee']))
+            if slot is None:
+                if task['date']>first:removed.add(task['id'])
+                continue
+            fresh=self._repeat_task(r,task['date'],task['assignee'],*slot)
+            changed={k:fresh[k] for k in ('name','desc','priority','duration','time','deadline','span','projectId') if task.get(k)!=fresh[k]}
+            if changed:
+                task.update(changed);self.put('tasks',task)
+        if removed:
+            self.db.executemany('DELETE FROM tasks WHERE id=?',[(i,) for i in removed])
+            # Inbox cards that pointed at an occurrence taken off have nothing to open.
+            for notice in self.all('notifications'):
+                if notice.get('reference') in removed and not notice.get('read'):
+                    notice['read']=True;self.put('notifications',notice)
+        self.materialize(today,horizon)
+        return len(removed)
 
     def _report_tasks(self):
         """Hide grouped periods without changing unrelated legacy diary counts."""

@@ -65,12 +65,13 @@ async function setLanguage(lang){
   if(S.user){try{await api('/api/action',{action:'profile.language',data:{lang}})}catch(e){toast(e.message);return}}
   try{localStorage.setItem(LANG_KEY,lang)}catch(_){}
   if(lang!==LANG){
-    try{if(UI.view==='settings')sessionStorage.setItem(RETURN_VIEW_KEY,'settings')}catch(_){}
+    try{if(RETURN_VIEWS.includes(UI.view))sessionStorage.setItem(RETURN_VIEW_KEY,UI.view)}catch(_){}
     const url=new URL(location.href);url.searchParams.delete('lang');url.searchParams.delete('langAuto');
     if(url.href!==location.href)location.replace(url.href);else location.reload();
   }
 }
-const RETURN_VIEW_KEY='hola-return-view';
+/* The language is changed in 个人设置 (admins may be in 系统设置): the reload comes back there. */
+const RETURN_VIEW_KEY='hola-return-view',RETURN_VIEWS=['personal','settings'];
 /* The account's saved language wins over this browser's, except while ?lang= is in the address. */
 function autoLang(){try{return new URLSearchParams(location.search).has('langAuto')}catch(_){return false}}
 function syncAccountLanguage(user){
@@ -91,11 +92,14 @@ function syncAccountLanguage(user){
 }
 /* 外观: a theme (Anthropic风 / Tempo风) and one of its palettes. The team
    default lives in settings (S.appearance; admins set it in 系统设置 → 外观);
-   anyone may follow it or pick their own in 系统设置 › 个人偏好, kept in this
-   browser under APPEARANCE_KEY. Both end up as data-theme / data-palette on
+   anyone may follow it or pick their own in 个人设置. One's own choice
+   belongs to the account (S.prefs.appearance, saved with profile.prefs), so
+   it follows the person to every browser and never lands on another account
+   that signs in on the same one. Both end up as data-theme / data-palette on
    <html>, which an inline script in index.html also sets from storage before
-   the stylesheet loads, so a reload never flashes the other theme. The team
-   default seen last is mirrored under APPEARANCE_TEAM_KEY for the same reason.
+   the stylesheet loads, so a reload never flashes the other theme: the
+   account's choice is mirrored under APPEARANCE_KEY with the account it is
+   of, the team default seen last under APPEARANCE_TEAM_KEY.
    Palette names stay Chinese here and are translated when shown. */
 const APPEARANCE_KEY='hola-appearance', APPEARANCE_TEAM_KEY='hola-appearance-team';
 const THEMES={
@@ -118,12 +122,46 @@ function normalizeAppearance(v){
   const palette=typeof v.palette==='string'&&Object.hasOwn(palettes,v.palette)?v.palette:Object.keys(palettes)[0];
   return {theme,palette};
 }
-/* One's own choice is read from storage once and kept here, so it still
-   applies on this page when storage refuses to keep it. */
-let appearanceOwn;
+/* One's own choice is kept here, so it still applies on this page when
+   storage refuses to keep it. Before the state arrives it is the mirror's. */
+let appearanceOwn,appearanceSaves=0,appearanceQueue=Promise.resolve();
+function appearanceMirror(){
+  try{
+    const raw=JSON.parse(localStorage.getItem(APPEARANCE_KEY)||'null');
+    return {value:normalizeAppearance(raw),user:typeof raw?.user==='string'?raw.user:''};
+  }catch(_){return {value:null,user:''}}
+}
+function writeAppearanceMirror(value){
+  const user=typeof S==='object'&&S?.user?.id||'';
+  try{if(value)localStorage.setItem(APPEARANCE_KEY,JSON.stringify(user?{...value,user}:value));else localStorage.removeItem(APPEARANCE_KEY)}catch(_){}
+}
 function appearanceOverride(){
-  if(appearanceOwn===undefined){try{appearanceOwn=normalizeAppearance(JSON.parse(localStorage.getItem(APPEARANCE_KEY)||'null'))}catch(_){appearanceOwn=null}}
+  if(appearanceOwn===undefined)appearanceOwn=appearanceMirror().value;
   return appearanceOwn;
+}
+/* The account keeps the choice; saves go out one after another so the last pick is the one that stays. */
+function saveAccountAppearance(value){
+  if(typeof S!=='object'||!S?.user?.id)return appearanceQueue;
+  const owner=S.user.id,keep=()=>{if(S.user?.id===owner)S.prefs={...(S.prefs||{}),appearance:value}};
+  keep();appearanceSaves++;
+  appearanceQueue=appearanceQueue.then(()=>api('/api/action',{action:'profile.prefs',data:{appearance:value}}))
+    .then(keep,e=>{if(S.user?.id===owner)toast(e?.message||tr('外观没有保存到账户，请重试'))})
+    .finally(()=>{appearanceSaves--});
+  return appearanceQueue;
+}
+/* Once the state is in, the account's choice is the one that applies here.
+   An account that never chose takes over what this browser had picked before
+   choices lived on accounts (a mirror with no account on it), once; a mirror
+   left by another account is not its own and goes. */
+function syncAccountAppearance(){
+  if(typeof S!=='object'||!S?.user?.id||appearanceSaves)return;
+  const prefs=S.prefs;if(!prefs||typeof prefs!=='object')return;
+  if(Object.hasOwn(prefs,'appearance')){appearanceOwn=normalizeAppearance(prefs.appearance);writeAppearanceMirror(appearanceOwn);return}
+  const mirror=appearanceMirror();
+  if(mirror.value&&(!mirror.user||mirror.user===S.user.id)){
+    appearanceOwn=mirror.value;writeAppearanceMirror(appearanceOwn);saveAccountAppearance(appearanceOwn);return;
+  }
+  appearanceOwn=null;if(mirror.value)writeAppearanceMirror(null);
 }
 function teamAppearance(){return normalizeAppearance(typeof S==='object'&&S?.appearance)||APPEARANCE_DEFAULT}
 function currentAppearance(){return appearanceOverride()||teamAppearance()}
@@ -145,7 +183,14 @@ function applyAppearance(){
 }
 function setAppearanceOverride(v){
   const next=appearanceOwn=normalizeAppearance(v);
-  try{if(next)localStorage.setItem(APPEARANCE_KEY,JSON.stringify(next));else localStorage.removeItem(APPEARANCE_KEY)}catch(_){}
+  writeAppearanceMirror(next);saveAccountAppearance(next);
+  return applyAppearance();
+}
+/* Signing out takes one's own look along: the login screen, and whoever signs
+   in next, start from the team's. */
+function leaveAccountAppearance(){
+  appearanceOwn=null;
+  try{localStorage.removeItem(APPEARANCE_KEY)}catch(_){}
   return applyAppearance();
 }
 /* Tempo风 types a title in: the characters step in at ≈28ms each, a whole
@@ -220,7 +265,9 @@ const ICON_PATHS={
   'file':'<path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5Z"/><path d="M14 2v6h6"/>',
   'copy':'<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   'undo':'<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
-  'upload':'<path d="M12 15V4"/><path d="m7 9 5-5 5 5"/><path d="M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/>'
+  'upload':'<path d="M12 15V4"/><path d="m7 9 5-5 5 5"/><path d="M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/>',
+  'gear':'<path d="M12.2 2h-.4a2 2 0 0 0-2 2v.2a2 2 0 0 1-1 1.7l-.4.3a2 2 0 0 1-2 0l-.2-.1a2 2 0 0 0-2.7.7l-.2.4a2 2 0 0 0 .7 2.7l.2.1a2 2 0 0 1 1 1.7v.5a2 2 0 0 1-1 1.8l-.2.1a2 2 0 0 0-.7 2.7l.2.4a2 2 0 0 0 2.7.7l.2-.1a2 2 0 0 1 2 0l.4.3a2 2 0 0 1 1 1.7v.2a2 2 0 0 0 2 2h.4a2 2 0 0 0 2-2v-.2a2 2 0 0 1 1-1.7l.4-.3a2 2 0 0 1 2 0l.2.1a2 2 0 0 0 2.7-.7l.2-.4a2 2 0 0 0-.7-2.7l-.2-.1a2 2 0 0 1-1-1.8v-.5a2 2 0 0 1 1-1.7l.2-.1a2 2 0 0 0 .7-2.7l-.2-.4a2 2 0 0 0-2.7-.7l-.2.1a2 2 0 0 1-2 0l-.4-.3a2 2 0 0 1-1-1.7V4a2 2 0 0 0-2-2Z"/><circle cx="12" cy="12" r="3"/>',
+  'lock':'<rect x="4.5" y="10.5" width="15" height="10.5" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>'
 };
 function icon(name,extra=''){
   const body=ICON_PATHS[name]||ICON_PATHS['diamond'];
@@ -613,8 +660,8 @@ async function refresh(){
   if(syncAccountLanguage(next.user))return;
   /* Read only on the load that stays, so a second language reload still comes back. */
   if(firstLoad){try{back=sessionStorage.getItem(RETURN_VIEW_KEY)||'';sessionStorage.removeItem(RETURN_VIEW_KEY)}catch(_){}}
-  S=next;lastStateAt=Date.now();restorePendingFormDrafts();if(S.dateHorizon)DATE_HORIZON=S.dateHorizon;rememberAccount(S.user.id);renderAll();
-  if(back==='settings')switchView('settings');
+  S=next;lastStateAt=Date.now();syncAccountAppearance();restorePendingFormDrafts();if(S.dateHorizon)DATE_HORIZON=S.dateHorizon;rememberAccount(S.user.id);renderAll();
+  if(RETURN_VIEWS.includes(back))switchView(back);
   if(typeof offerTour==='function')offerTour();renderPip();if(typeof loadSpeechStatus==='function')loadSpeechStatus();
   if(typeof updateChatDot==='function')updateChatDot();
 }
@@ -652,8 +699,8 @@ async function refreshInboxState(){
     try{
       const next=await getState();
       if(next.dateHorizon)DATE_HORIZON=next.dateHorizon;
-      if(next.user?.id!==S.user?.id){S=next;renderAll();return}
-      S=next;
+      if(next.user?.id!==S.user?.id){S=next;syncAccountAppearance();renderAll();return}
+      S=next;syncAccountAppearance();
       if(UI.view==='inbox')renderInbox();
     }catch(e){}
     finally{inboxRefreshPromise=null}
@@ -669,6 +716,8 @@ function switchView(view){
   /* 成果库 lives in the project space now; an old link lands on its shelf. */
   if(view==='achievements'){view='projects';UI.shelf='achievements';UI.space='';UI.folder=''}
   if(view==='accounts'&&!S.user?.admin){view='calendar'}
+  /* 系统设置 holds the team's rules; what a member may set is in 个人设置. */
+  if(view==='settings'&&!S.user?.admin)view='personal';
   const changed=UI.view!==view;
   if(changed)cancelMeetingOpen();
   UI.view=view;
@@ -681,11 +730,13 @@ function switchView(view){
   const shown=$(`#${view}View`),seen=UI.seenViews||(UI.seenViews=new Set());
   shown?.classList?.toggle('is-revisit',seen.has(view));seen.add(view);
   $$('.nav-item').forEach(n=>n.classList.toggle('active',n.dataset.view===view));
+  const gear=$('#personalSettingsBtn');
+  if(gear?.classList){gear.classList.toggle('is-on',view==='personal');gear[view==='personal'?'setAttribute':'removeAttribute']?.('aria-current','page')}
   if(changed)tempoTypewriter(shown?.querySelector?.('.page-intro h1'));
   if(view!=='today'&&typeof syncFilterLinks==='function')syncFilterLinks();
   const labels={today:tr('今日任务'),calendar:tr('周视图'),projects:tr('项目空间'),timeline:tr('项目时间轴'),
     achievements:tr('成果库'),archive:tr('档案室'),drafts:tr('草稿箱'),inbox:tr('收件箱'),accounts:tr('账户管理'),
-    settings:tr('系统设置'),dayDetail:tr('日期详情'),chat:tr('沟通区'),guide:tr('使用教程')};
+    settings:tr('系统设置'),personal:tr('个人设置'),dayDetail:tr('日期详情'),chat:tr('沟通区'),guide:tr('使用教程')};
   $('#crumbCurrent').textContent=`/ ${labels[view]||view}`;
   renderScheduleScope();
   if(view==='calendar')renderCalendar();
@@ -700,6 +751,7 @@ function switchView(view){
   if(view==='accounts')renderAccounts();
   if(view==='guide')renderGuide();
   if(view==='settings'){if(changed){UI.settingsPage=UI.settingsPageNext||'';UI.settingsPageNext=''}renderSettings()}
+  if(view==='personal')renderPersonalView();
   if(view==='chat'){renderChatChannels();loadChat(true);refreshChatPresence();startChatPolling()}else{stopChatPolling()}
   /* The badge hides while you are in the room; leaving it should reveal what is
      still unread there, without waiting for the next poll. updateChatDot is
@@ -981,6 +1033,9 @@ function openDrawer(id){
     +`${tr('{0}开始任务',icon('play'))}</button>`:''}<button class="primary-btn complete-btn" id="completeTask">${tr('{0}记录完成',icon('check'))}`
     +`</button><button class="defer-btn" id="deferTask">${tr('{0}未完成，递延',icon('arrow-up-right'))}</button></div>`:'';
   const editSummary=editPending?renderEditRequestSummary(t):'';
+  /* An occurrence of a fixed task says which rule put it there; whoever
+     manages rules can go from it to the rule. */
+  const rule=t.repeatId?(S.repeats||[]).find(x=>x.id===t.repeatId):null;
   /* superadmin removes any task; a project's Owner removes work in their running project. */
   const canDelete=canDeleteTask(t);
   const canDirectEdit=(S.user.admin||(perform&&ownTemp)||giver)&&!editPending&&(!p||p.status==='active')
@@ -996,14 +1051,16 @@ function openDrawer(id){
     +`${t.status==='done'?'':daysCount(S.today,taskEnd(t))<0?'overdue-text':''}">${escapeHTML(ddlText(t))}</strong>`
     +`</div><div><span>${tr('负责人')}</span><strong>${escapeHTML(nameOf(t.assignee))}</strong></div>`
     +`${!t.projectId&&t.creator&&t.creator!==t.assignee?`<div><span>${tr('指派人')}</span><strong>${escapeHTML(nameOf(t.creator))}`
-    +`</strong></div>`:''}</div>`
+    +`</strong></div>`:''}${rule?`<div><span>${tr('固定任务')}</span><strong>${escapeHTML(repeatPattern(rule))} · `
+    +`${escapeHTML(rule.time||'09:00')}${rule.active===false?` · ${tr('已暂停')}`:''}</strong></div>`:''}</div>`
     +`${canRequestEdit?tr('<button class="secondary-btn edit-task-request-btn" id="requestTaskEdit">申请修改任务</button>'):''}`
     +`${canDirectEdit?tr('<button class="secondary-btn edit-task-request-btn" id="directTaskEdit">直接调整任务</button>'):''}`
+    +`${rule&&S.user.admin?`<button class="secondary-btn" id="editRepeatRule">${tr('编辑固定安排')}</button>`:''}`
     +`${manage?tr('<button class="secondary-btn" id="adjustTaskAssignment">调整任务指派</button>'):''}`
     +`${canDelete?tr('<button class="secondary-btn danger-btn" id="deleteTask">删除此任务</button>'):''}<div class="history">`
     +`<h3>${tr('任务记录')}</h3>${taskHistoryHTML(t,lineageIds)}</div>${actionCopy}`
     +`${completionActions}${editReviewActions}`;
-  $('#taskDrawer').classList.remove('hidden');prepareDialog($('#taskDrawer .task-drawer'),$('#drawerContent'),'drawerTitle');if(opening)focusDialog($('#taskDrawer .task-drawer'),null);$('#startTask')?.addEventListener('click',()=>act('task.start',{id:t.id}).then(()=>closeDrawer()).catch(()=>{}));$('#completeTask')?.addEventListener('click',()=>complete(t));$('#deferTask')?.addEventListener('click',()=>defer(t));$('#requestTaskEdit')?.addEventListener('click',()=>editTaskRequest(id));$('#directTaskEdit')?.addEventListener('click',()=>editTaskRequest(id,true));$('#adjustTaskAssignment')?.addEventListener('click',()=>editTaskAssignment(id));$('#deleteTask')?.addEventListener('click',async()=>{if(!confirm(tr('确认删除「{0}」？删除后将从日历移除，之前的递延记录一并删除。',t.name)))return;try{await act('task.delete',{id:t.id});closeDrawer()}catch(e){}});$('#editCompletion')?.addEventListener('click',()=>editCompletion(t));$('#reopenTask')?.addEventListener('click',()=>reopenTask(t));$('#approveEditRequest')?.addEventListener('click',()=>reviewTaskEdit(t.id,true));$('#rejectEditRequest')?.addEventListener('click',()=>reviewTaskEdit(t.id,false));
+  $('#taskDrawer').classList.remove('hidden');prepareDialog($('#taskDrawer .task-drawer'),$('#drawerContent'),'drawerTitle');if(opening)focusDialog($('#taskDrawer .task-drawer'),null);$('#startTask')?.addEventListener('click',()=>act('task.start',{id:t.id}).then(()=>closeDrawer()).catch(()=>{}));$('#completeTask')?.addEventListener('click',()=>complete(t));$('#deferTask')?.addEventListener('click',()=>defer(t));$('#requestTaskEdit')?.addEventListener('click',()=>editTaskRequest(id));$('#directTaskEdit')?.addEventListener('click',()=>editTaskRequest(id,true));$('#adjustTaskAssignment')?.addEventListener('click',()=>editTaskAssignment(id));$('#editRepeatRule')?.addEventListener('click',()=>{closeDrawer();fixedTask(rule.id)});$('#deleteTask')?.addEventListener('click',async()=>{if(!confirm(tr('确认删除「{0}」？删除后将从日历移除，之前的递延记录一并删除。',t.name)))return;try{await act('task.delete',{id:t.id});closeDrawer()}catch(e){}});$('#editCompletion')?.addEventListener('click',()=>editCompletion(t));$('#reopenTask')?.addEventListener('click',()=>reopenTask(t));$('#approveEditRequest')?.addEventListener('click',()=>reviewTaskEdit(t.id,true));$('#rejectEditRequest')?.addEventListener('click',()=>reviewTaskEdit(t.id,false));
 }
 function taskEditRequest(t){
   if(!t)return null;
@@ -1359,7 +1416,8 @@ function projectActionsHTML(p){
 /* A project's task list: the root of each line of work, in the chosen order. */
 function projectCardHTML(p){
     const mode=projectSortMode(p),tasks=sortProjectTasks(p,S.tasks.filter(t=>t.projectId===p.id&&t.status!=='deferred'&&!t.repeatId&&!isSuperseded(t)),mode);
-    const fixed=(S.repeats||[]).filter(r=>r.projectId===p.id&&r.active!==false);
+    /* A paused rule stays listed for those who can switch it back on. */
+    const fixed=(S.repeats||[]).filter(r=>r.projectId===p.id&&(r.active!==false||S.user.admin));
     const manage=canManageProject(p)&&p.status==='active';
     const drag=manage&&mode==='manual'&&tasks.length>1,byId=new Map(S.tasks.map(t=>[t.id,t]));
     const sorter=tasks.length>1?`<select class="project-task-sort" data-project="${escapeHTML(p.id)}" aria-label="${tr('任务排序')}">${Object.entries(PROJECT_SORTS).map(([k,v])=>`<option value="${k}" ${k===mode?'selected':''}>${v}</option>`).join('')}</select>`:'';
@@ -1370,9 +1428,11 @@ function projectCardHTML(p){
       'doing'].includes(t.status)?`<button class="ghost-btn assign-project-task" data-id="${escapeHTML(t.id)}">${tr('调整指派')}`
       +`</button>`:''})).join('')||`<p class="project-task-empty">${p.status==='pending'?tr('待审批'):tr('暂无任务')}</p>`}`
       +`${fixed.length?`<div class="project-tree-label">${tr('固定任务')} <span>${fixed.length}</span></div>`
-      +`${fixed.map(r=>`<div class="project-fixed-row"><strong>${escapeHTML(r.name)}</strong><small>`
+      +`${fixed.map(r=>`<div class="project-fixed-row${r.active===false?' is-paused':''}"><strong>${escapeHTML(r.name)}</strong><small>`
       +`${escapeHTML(repeatPattern(r))} · ${escapeHTML(r.time||'09:00')} · `
-      +`${escapeHTML((r.assignees||[]).map(nameOf).join('、'))}${r.end?` ${tr('· 至 {0}',escapeHTML(r.end))}`:''}</small>`
+      +`${escapeHTML((r.assignees||[]).map(nameOf).join('、'))}${r.end?` ${tr('· 至 {0}',escapeHTML(r.end))}`:''}`
+      +`${r.active===false?` · ${tr('已暂停')}`:''}</small>`
+      +`${S.user.admin?`<span class="project-fixed-actions">${repeatActionsHTML(r,{project:false})}</span>`:''}`
       +`</div>`).join('')}`:''}</div>`;
 }
 /* The eyebrow above a folder or project names the levels above it; each opens. */
@@ -1389,6 +1449,7 @@ function bindProjectCards(){
   $$('.add-project-task').forEach(b=>b.onclick=()=>newTask(b.dataset.project));
   $$('.project-task-open').forEach(b=>b.onclick=()=>openDrawer(b.dataset.id));
   $$('.assign-project-task').forEach(b=>b.onclick=()=>editTaskAssignment(b.dataset.id));
+  bindRepeatActions();
   $$('.project-task-sort').forEach(s=>s.onchange=()=>{setProjectSortMode(s.dataset.project,s.value);renderProjects()});
   bindProjectTaskDrag();
   $$('.approve-project').forEach(b=>b.onclick=()=>{const n=S.notifications.find(n=>n.kind==='approval'&&n.reference===b.dataset.id);if(n)openNotification(n.id)});
@@ -2750,6 +2811,28 @@ function repeatProjectDialog(repeatId){
   if(choices.length){$('#repeatTarget').onchange=sync;sync();$('#repeatAttach').onclick=()=>save($('#repeatTarget').value)}
   $('#repeatDetach')?.addEventListener('click',()=>save(null));
 }
+/* 暂停 takes the rule's untouched occurrences off the calendar from tomorrow,
+   so it asks first; 启用 puts them back. */
+async function toggleRepeat(id){
+  const r=(S.repeats||[]).find(x=>x.id===id);if(!r)return;
+  const active=r.active===false;
+  if(!active&&!confirm(tr('暂停「{0}」？明天起尚未开始的安排会从日历撤下，启用后恢复。',r.name)))return;
+  try{await act('repeat.toggle',{id,active},{quiet:true});toast(active?tr('已启用'):tr('已暂停'))}catch(e){}
+}
+/* A rule's actions are the same buttons wherever the rule is listed. */
+function repeatActionsHTML(r,{project=true}={}){
+  const id=escapeHTML(r.id),paused=r.active===false;
+  return `<button class="ghost-btn edit-repeat" data-id="${id}">${tr('编辑')}</button>`
+    +(project?`<button class="ghost-btn repeat-project" data-id="${id}">${r.projectId?tr('调整项目'):tr('挂载到项目')}</button>`:'')
+    +(paused?'':`<button class="ghost-btn skip-repeat" data-id="${id}">${tr('挖空本次')}</button>`)
+    +`<button class="ghost-btn toggle-repeat" data-id="${id}">${paused?tr('启用'):tr('暂停')}</button>`;
+}
+function bindRepeatActions(){
+  $$('.edit-repeat').forEach(b=>b.onclick=()=>fixedTask(b.dataset.id));
+  $$('.repeat-project').forEach(b=>b.onclick=()=>repeatProjectDialog(b.dataset.id));
+  $$('.skip-repeat').forEach(b=>b.onclick=()=>skipRepeatDialog(b.dataset.id));
+  $$('.toggle-repeat').forEach(b=>b.onclick=()=>toggleRepeat(b.dataset.id));
+}
 function renderRepeats(){
   const list=$('#repeatList');if(!list)return;const repeats=S.repeats||[];
   const patternOf=repeatPattern;
@@ -2759,9 +2842,8 @@ function renderRepeats(){
     const spanText=span>1?` ${tr('· 持续 {0} 天',span)}`:'';
     const untilText=r.end?` ${tr('· 至 {0}',escapeHTML(r.end))}`:'';
     const project=r.projectId&&S.projects.find(x=>x.id===r.projectId),projectText=r.projectId?` ${tr('· 项目 {0}',escapeHTML(project?.name||tr('已结束')))}`:'';
-    return `<article class="repeat-admin-item"><div><strong>${escapeHTML(r.name)}</strong><span>${escapeHTML(patternOf(r))} · ${escapeHTML(r.time||'09:00')} · ${escapeHTML((r.assignees||[]).join('、'))}</span><small>${state}${projectText}${spanText}${untilText}${r.skipDates?.length?` ${tr('· 已挖空 {0} 天',r.skipDates.length)}`:''}</small></div><div class="repeat-admin-actions"><button class="ghost-btn repeat-project" data-id="${escapeHTML(r.id)}">${r.projectId?tr('调整项目'):tr('挂载到项目')}</button><button class="ghost-btn skip-repeat" data-id="${escapeHTML(r.id)}">${tr('挖空本次')}</button></div></article>`}).join('')||tr('<p class="muted">还没有固定任务规则。</p>');
-  $$('.repeat-project').forEach(b=>b.onclick=()=>repeatProjectDialog(b.dataset.id));
-  $$('.skip-repeat').forEach(b=>b.onclick=()=>skipRepeatDialog(b.dataset.id));
+    return `<article class="repeat-admin-item${r.active===false?' is-paused':''}"><div><strong>${escapeHTML(r.name)}</strong><span>${escapeHTML(patternOf(r))} · ${escapeHTML(r.time||'09:00')} · ${escapeHTML((r.assignees||[]).map(nameOf).join('、'))}</span><small>${state}${projectText}${spanText}${untilText}${r.skipDates?.length?` ${tr('· 已挖空 {0} 天',r.skipDates.length)}`:''}</small></div><div class="repeat-admin-actions">${repeatActionsHTML(r)}</div></article>`}).join('')||tr('<p class="muted">还没有固定任务规则。</p>');
+  bindRepeatActions();
 }
 /* 挖空本次: the day is picked from a calendar rather than typed out. */
 function skipRepeatDialog(id){
@@ -3139,9 +3221,7 @@ function bindAiSettingsPage(box){
 function renderSettings(){
   if(renderSettingsPage())return;
   const admin=Boolean(S.user?.admin),superadmin=S.user?.role==='superadmin';
-  $$('#settingsView .setting-row').forEach(row=>row.classList.toggle('is-forbidden',row.dataset.role==='self'?false:row.dataset.role==='superadmin'?!superadmin:!admin));
-  renderPersonalSettings();
-  $('#settingsSearch')?.setAttribute?.('placeholder',admin?tr('搜索设置，例如：补报、规则组、每周'):tr('搜索设置，例如：语言、外观'));
+  $$('#settingsView .setting-row').forEach(row=>row.classList.toggle('is-forbidden',row.dataset.role==='superadmin'?!superadmin:!admin));
   renderRepeatStackingSetting();
   renderProjectAutomationSetting();
   renderCollectionSchedule();
@@ -3176,35 +3256,40 @@ function flashSaved(target,text=tr('已保存')){
   status.textContent=text;status.classList.add('is-on');clearTimeout(status._hide);
   status._hide=setTimeout(()=>status.classList.remove('is-on'),1800);
 }
-function renderSettingsNav(){
-  const nav=$('#settingsNav');if(!nav)return;
-  const groups=$$('#settingsView .settings-group').filter(g=>g.querySelector('.setting-row:not(.is-forbidden)'));
-  $$('#settingsView .settings-group').forEach(g=>g.classList.toggle('is-forbidden',!groups.includes(g)));
-  const active=UI.settingsSection&&groups.some(g=>g.id===UI.settingsSection)?UI.settingsSection:groups[0]?.id;
+/* 系统设置 and 个人设置 are laid out alike: categories on the left, one row
+   per setting. The category nav is the same code for both pages. */
+const SETTINGS_NAVS={settings:{view:'#settingsView',nav:'#settingsNav',section:'settingsSection',observer:'settingsObserver'},
+  personal:{view:'#personalView',nav:'#personalNav',section:'personalSection',observer:'personalObserver'}};
+function renderSettingsNav(page='settings'){
+  const at=SETTINGS_NAVS[page],nav=$(at.nav);if(!nav)return;
+  const groups=$$(`${at.view} .settings-group`).filter(g=>g.querySelector('.setting-row:not(.is-forbidden)'));
+  $$(`${at.view} .settings-group`).forEach(g=>g.classList.toggle('is-forbidden',!groups.includes(g)));
+  const active=UI[at.section]&&groups.some(g=>g.id===UI[at.section])?UI[at.section]:groups[0]?.id;
   nav.innerHTML=groups.map(g=>`<button type="button" class="settings-nav-item${g.id===active?' is-on':''}" data-target="${g.id}"`
     +`${g.id===active?' aria-current="true"':''}>${icon(g.dataset.navIcon)}<span>${escapeHTML(g.dataset.nav)}</span></button>`).join('');
-  $$('#settingsNav [data-target]').forEach(b=>b.onclick=()=>{
+  $$(`${at.nav} [data-target]`).forEach(b=>b.onclick=()=>{
     const group=document.getElementById(b.dataset.target);if(!group)return;
-    UI.settingsLock=Date.now();setSettingsSection(group.id);
+    UI.settingsLock=Date.now();setSettingsSection(group.id,page);
     group.scrollIntoView({block:'start',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});
   });
-  watchSettingsScroll(groups);
+  watchSettingsScroll(groups,page);
 }
-function setSettingsSection(id){
-  UI.settingsSection=id;
-  $$('#settingsNav [data-target]').forEach(b=>{const on=b.dataset.target===id;b.classList.toggle('is-on',on);on?b.setAttribute('aria-current','true'):b.removeAttribute('aria-current')});
+function setSettingsSection(id,page='settings'){
+  const at=SETTINGS_NAVS[page];UI[at.section]=id;
+  $$(`${at.nav} [data-target]`).forEach(b=>{const on=b.dataset.target===id;b.classList.toggle('is-on',on);on?b.setAttribute('aria-current','true'):b.removeAttribute('aria-current')});
 }
 /* The category under the top of the page lights up as one scrolls; a click on
    the nav holds its choice while the smooth scroll passes the others. */
-function watchSettingsScroll(groups){
+function watchSettingsScroll(groups,page='settings'){
   if(typeof IntersectionObserver!=='function')return;
-  UI.settingsObserver?.disconnect();
-  UI.settingsObserver=new IntersectionObserver(entries=>{
+  const slot=SETTINGS_NAVS[page].observer;
+  UI[slot]?.disconnect();
+  UI[slot]=new IntersectionObserver(entries=>{
     if(Date.now()-(UI.settingsLock||0)<700)return;
     const top=entries.filter(e=>e.isIntersecting).sort((a,b)=>a.boundingClientRect.top-b.boundingClientRect.top)[0];
-    if(top)setSettingsSection(top.target.id);
+    if(top)setSettingsSection(top.target.id,page);
   },{rootMargin:'-120px 0px -55% 0px'});
-  groups.forEach(g=>UI.settingsObserver.observe(g));
+  groups.forEach(g=>UI[slot].observe(g));
 }
 /* Search matches a row's title, description and a few extra words. */
 function applySettingsFilter(){
@@ -3351,7 +3436,7 @@ function renderAppearanceSetting(){
   box.innerHTML=`<div class="appearance-pick"><div class="rule-seg appearance-themes" role="radiogroup" aria-label="${tr('主题')}">`
     +`${Object.entries(THEMES).map(([id,t])=>`<button type="button" class="rule-opt${id===shown?' is-on':''}" role="radio" aria-checked="${id===shown}" data-theme-tab="${id}">${escapeHTML(tr(t.name))}</button>`).join('')}</div>`
     +`<div class="palette-grid" role="radiogroup" aria-label="${tr('配色')}">${palettes.map(p=>paletteSwatchHTML(shown,p)).join('')}</div>`
-    +`<p class="muted appearance-hint">${tr('全员默认的外观；每个人仍可在「我的外观」里换成自己的。')}</p></div>`;
+    +`<p class="muted appearance-hint">${tr('全员默认的外观；每个人仍可在「个人设置」里换成自己的。')}</p></div>`;
   box.querySelectorAll('.palette-swatch').forEach(b=>{const on=sameAppearance(team,{theme:b.dataset.pickTheme,palette:b.dataset.pickPalette});b.classList.toggle('is-on',on);b.setAttribute('aria-checked',String(on))});
   /* A theme tab only shows that theme's palettes; the team's look changes once a palette is picked. */
   box.querySelectorAll('[data-theme-tab]').forEach(b=>b.onclick=()=>{box.dataset.theme=b.dataset.themeTab;renderAppearanceSetting()});
@@ -3577,7 +3662,8 @@ function renderAccountMenu(){
   const others=knownAccounts().filter(id=>id!==S.user.id).map(userById).filter(u=>u?.active);
   const head=`<div class="account-menu-head">${avatarHTML(S.user.id,'large')}<div class="account-menu-identity"><strong>${escapeHTML(me.displayName||S.user.id)}</strong>${me.nickname?`<span class="name-tag nick">${escapeHTML(me.nickname)}</span>`:''}<small>${escapeHTML(accountRoleLabel(S.user))}</small></div>${me.signature?`<em class="signature">${escapeHTML(me.signature)}</em>`:''}</div>`;
   const row=(action,label,hint)=>`<button class="account-menu-item" data-action="${action}" role="menuitem">${escapeHTML(label)}${hint?`<small>${escapeHTML(hint)}</small>`:''}</button>`;
-  const mine=`<div class="account-menu-group">${row('profile',tr('我的资料'),tr('昵称 / 头像 / 签名'))}${row('password',tr('修改密码'))}${row('desktop',tr('连接桌面 App'),tr('Windows / macOS'))}${S.user?.admin?row('accounts',tr('账户管理')):''}${row('settings',tr('系统设置'))}</div>`;
+  /* What is one's own is one page, 个人设置; the menu is for getting around and changing who is signed in. */
+  const mine=`<div class="account-menu-group">${row('personal',tr('个人设置'),tr('资料 / 语言 / 外观 / 密码'))}${S.user?.admin?row('accounts',tr('账户管理'))+row('settings',tr('系统设置')):''}</div>`;
   const switchGroup=`<div class="account-menu-group"><span class="account-menu-label">${tr('切换账户')}</span>${others.map(u=>`<button class="account-menu-item switch" data-user="${escapeHTML(u.id)}" role="menuitem">${avatarHTML(u.id)}<span>${escapeHTML(u.displayName||u.id)}${u.nickname?`<small>${escapeHTML(u.nickname)}</small>`:''}</span></button>`).join('')}<button class="account-menu-item switch" data-user="" role="menuitem">${tr('登录其他账户')}</button></div>`;
   const foot=`<div class="account-menu-group"><button class="account-menu-item danger" data-action="logout" role="menuitem">${tr('退出登录')}</button></div>`;
   menu.innerHTML=`${head}${mine}${switchGroup}${foot}`;
@@ -3585,8 +3671,27 @@ function renderAccountMenu(){
   menu.querySelectorAll('.account-menu-item.switch').forEach(b=>b.onclick=()=>signOutTo(b.dataset.user));
   positionAccountMenu();
 }
-/* 界面语言 and 我的外观 are each person's own, in 系统设置 › 个人偏好 for
-   everyone (#123); the login screen offers the language before anyone signs in. */
+/* 个人设置: one page per person, opened from the gear beside their name.
+   资料 is who they are, 语言与外观 how their pages read and look, 账户与安全
+   their sign-in. Every piece is the function and the storage the rest of the
+   app already uses: editProfile() and profile.self for 资料, setLanguage()
+   for 界面语言, setAppearanceOverride() for 外观, changeOwnPassword(),
+   connectDesktopApp() and signOutTo(). */
+function renderPersonalView(){
+  if(!S.user)return;
+  const me=userById(S.user.id)||{},eyebrow=$('#personalEyebrow'),box=$('#profileSetting');
+  if(eyebrow)eyebrow.textContent=`${S.user.id} · ${accountRoleLabel(S.user)}`;
+  if(box){
+    box.innerHTML=`<div class="profile-card">${avatarHTML(S.user.id,'large')}<div class="profile-card-text"><strong>${escapeHTML(me.displayName||S.user.id)}`
+      +`${me.nickname?` <span class="name-tag nick">${escapeHTML(me.nickname)}</span>`:''}</strong>`
+      +`${me.signature?`<span class="profile-card-sign">${escapeHTML(me.signature)}</span>`:''}</div>`
+      +`<button type="button" class="secondary-btn" id="editOwnProfile">${tr('编辑资料')}</button></div>`;
+    const edit=$('#editOwnProfile');if(edit)edit.onclick=()=>editProfile(S.user.id,'self');
+  }
+  renderPersonalSettings();renderSettingsNav('personal');
+}
+/* 界面语言 and 我的外观 are each person's own (#123); the login screen offers
+   the language before anyone signs in. */
 function renderPersonalSettings(){
   const lang=$('#languageSetting'),look=$('#myAppearanceSetting');
   if(lang){lang.innerHTML=languageChooserHTML('settings-choice');bindLanguageChooser(lang)}
@@ -3598,7 +3703,7 @@ function languageChooserHTML(cls){
 }
 function bindLanguageChooser(root){root.querySelectorAll('.language-option').forEach(b=>b.onclick=()=>setLanguage(b?.dataset?.lang))}
 /* 外观 sits under it: 跟随团队 or a theme of one's own, then that theme's
-   palettes as dots. The choice is this browser's and applies at once. */
+   palettes as dots. The choice is the account's and applies at once. */
 function appearanceChooserHTML(cls){
   const own=appearanceOverride(),team=teamAppearance(),shown=own||team;
   const opt=(id,label,on)=>`<button type="button" class="language-option${on?' is-active':''}" data-appearance="${id}" aria-pressed="${on}">${escapeHTML(label)}</button>`;
@@ -3623,22 +3728,73 @@ function bindAppearanceChooser(root){
     b.onclick=()=>pick({theme,palette},`.palette-dot[data-pick-palette="${palette}"]`);
   });
 }
+/* 浮层. Every menu that drops out of a button is placed here, all the same
+   way: in the browser's top layer, where no sticky bar, scrolling pane or
+   clipped card can cover it; on the side of its button that has room; never
+   past the window's edge; scrolling inside itself when it is taller than the
+   room there is. floatOpen() shows a panel against its anchor, floatClose()
+   puts it back where the stylesheet has it, and floatReflow() follows a
+   scroll or a resize. Without the Popover API the panel is fixed above the
+   page instead. */
+const FLOATS=new Map();
+function floatPlace(panel){
+  const f=FLOATS.get(panel);if(!f)return;
+  if(panel.isConnected===false||f.anchor.isConnected===false){floatClose(panel);return}
+  const a=f.anchor.getBoundingClientRect(),vw=window.innerWidth,vh=window.innerHeight,edge=8,gap=f.gap??6,s=panel.style;
+  /* A button scrolled out of sight takes its menu with it. */
+  if(f.onLost&&(a.bottom<0||a.top>vh||a.right<0||a.left>vw||!a.width&&!a.height)){f.onLost();return}
+  const scrolled=panel.scrollTop;
+  Object.assign(s,{position:'fixed',right:'auto',bottom:'auto',margin:'0',maxHeight:''});
+  if(f.width)s.width=Math.max(120,Math.min(f.width(a),vw-edge*2))+'px';
+  const w=panel.offsetWidth,h=panel.offsetHeight;
+  const below=vh-edge-a.bottom-gap,above=a.top-gap-edge;
+  const up=f.side==='top'?above>=h||above>=below:below<h&&above>below;
+  const room=Math.max(96,up?above:below);
+  if(h>room)Object.assign(s,{maxHeight:room+'px',overflowY:'auto'});
+  const left=f.align==='start'?a.left+(f.inset||0):a.right-w-(f.inset||0);
+  s.left=Math.max(edge,Math.min(vw-w-edge,left))+'px';
+  s.top=Math.max(edge,up?a.top-gap-Math.min(h,room):a.bottom+gap)+'px';
+  if(panel.dataset)panel.dataset.floatSide=up?'top':'bottom';
+  if(scrolled)panel.scrollTop=scrolled;
+}
+function floatOpen(panel,anchor,options={}){
+  if(!panel?.style||!anchor?.getBoundingClientRect||typeof window==='undefined')return false;
+  const shown=FLOATS.has(panel);
+  FLOATS.set(panel,{...options,anchor});
+  if(!shown){
+    panel.classList?.add('is-floating');
+    if(typeof panel.showPopover==='function'){
+      try{panel.setAttribute('popover','manual');panel.showPopover()}catch(_){panel.removeAttribute?.('popover')}
+    }
+  }
+  floatPlace(panel);return true;
+}
+function floatClose(panel){
+  if(!panel||!FLOATS.delete(panel))return;
+  try{if(panel.matches?.(':popover-open'))panel.hidePopover()}catch(_){}
+  panel.removeAttribute?.('popover');panel.classList?.remove('is-floating');
+  if(panel.dataset)delete panel.dataset.floatSide;
+  ['position','left','top','right','bottom','margin','maxHeight','overflowY','width'].forEach(k=>{panel.style[k]=''});
+}
+function floatReflow(){[...FLOATS.keys()].forEach(floatPlace)}
+/* Menus built on <details>: one open at a time, floated like the rest, and
+   closed by picking an item, clicking elsewhere or Esc. */
+const MENU_DETAILS='details.space-more,details.space-file-create';
+function closeDetailMenus(except){$$(MENU_DETAILS).forEach(d=>{if(d!==except&&d.open)d.open=false})}
+function syncDetailMenu(d){
+  const panel=d.querySelector('.space-file-options'),summary=d.querySelector('summary');if(!panel||!summary)return;
+  summary.setAttribute('aria-expanded',String(d.open));
+  if(!d.open){floatClose(panel);return}
+  closeDetailMenus(d);floatOpen(panel,summary,{align:'end',onLost:()=>{d.open=false}});
+}
 function positionAccountMenu(){
   const menu=$('#accountMenu'),anchor=$('#workspaceSwitcher');
-  if(!menu||menu.classList.contains('hidden')||!anchor?.getBoundingClientRect||typeof window==='undefined')return;
-  const rect=anchor.getBoundingClientRect(),width=Math.min(300,window.innerWidth-24);
-  Object.assign(menu.style,{position:'fixed',width:width+'px',right:'auto',
-    maxHeight:Math.min(520,window.innerHeight*.72,window.innerHeight-24)+'px'});
-  const left=window.innerWidth<=760?rect.right-width:rect.left;
-  menu.style.left=Math.max(12,Math.min(window.innerWidth-width-12,left))+'px';
-  const below=rect.bottom+8,above=rect.top-menu.offsetHeight-8;
-  menu.style.top=Math.max(12,below+menu.offsetHeight<=window.innerHeight-12?below:above)+'px';
+  if(!menu||menu.classList.contains('hidden'))return;
+  floatOpen(menu,anchor,{align:'start',gap:8,width:()=>300});
 }
 function accountMenuAction(action){
   toggleAccountMenu(false);
-  if(action==='profile')editProfile(S.user.id,'self');
-  else if(action==='password')changeOwnPassword();
-  else if(action==='desktop')connectDesktopApp();
+  if(action==='personal')switchView('personal');
   else if(action==='accounts')switchView('accounts');
   else if(action==='settings')switchView('settings');
   else if(action==='logout')signOutTo('');
@@ -3691,6 +3847,7 @@ async function signOutTo(userId){
     await saving;
   }
   try{await api('/api/logout',{})}catch(_){}
+  leaveAccountAppearance();
   showAuth();
   $('#loginUser').value=userId||'';
   if(userId)$('#loginPass').focus();else $('#loginUser').focus();
@@ -3702,7 +3859,7 @@ function toggleAccountMenu(open){
   if(next)renderAccountMenu();
   menu.classList.toggle('hidden',!next);
   btn?.setAttribute('aria-expanded',next?'true':'false');
-  if(next)positionAccountMenu();
+  if(next)positionAccountMenu();else floatClose(menu);
 }
 function deleteAccount(id){
   const x=S.users.find(u=>u.id===id);
@@ -3864,7 +4021,13 @@ const DRAFT_OPENERS = {
     }
   },
   requestProjectCompletion: id => requestProjectCompletion(id),
-  fixedTask: () => fixedTask(),
+  fixedTask: id => {
+    if (!id) {
+      fixedTask();
+    } else if ((S.repeats ?? []).some(r => r.id === id)) {
+      fixedTask(id);
+    }
+  },
   reviewTaskEdit: (id, notice) => {
     if (pendingRequest(S.editRequests, id)) {
       reviewTaskEdit(id, false, notice || undefined);
@@ -3995,7 +4158,7 @@ function bindFormDrafts(root) {
   UI.formDraftBound = true;
   const schedule = e => {
     const f = UI.formDraft;
-    if (!f || !f.fields.includes(e.target)) {
+    if (!f || !(f.fields.includes(e.target) || e.target?.closest?.('[data-draft-extra]'))) {
       return;
     }
     f.dirty = true;
@@ -4427,26 +4590,48 @@ function newProject(){
   if(admin){$('#projectOwner').onchange=syncOwner;syncOwner()}
   $('#confirmProject').onclick=async()=>{const start=$('#projectStart').value,end=$('#projectEnd').value;if(!$('#projectName').value.trim()||!start){toast(tr('请填写项目名称和开始日期'));return}if(end&&end<start){toast(tr('截止日期不能早于开始日期'));return}const data={name:$('#projectName').value,desc:$('#projectDesc').value,start,end,cycle:end?'range':'infinite',members:$$('input[name="projectMember"]:checked').map(x=>x.value)};if(admin)data.owner=$('#projectOwner').value;try{const p=await api('/api/action',{action:'project.create',data});await refresh();toast(p?.status==='pending'?tr('申请已提交，等待审批'):tr('项目已创建'));closeModal()}catch(e){toast(e.message)}};
 }
-function fixedTask(){
-  const users=S.users.filter(u=>u.active&&!u.admin),days=[tr('周一'),tr('周二'),tr('周三'),tr('周四'),tr('周五'),tr('周六'),tr('周日')];
-  const monthOptions=Array.from({length:31},(_,i)=>i+1).map(n=>`<option value="${n}" ${n===1?'selected':''}>${tr('{0} 号',n)}</option>`).join('');
-  openModal(`<div class="eyebrow">${tr('Super Admin · 固定任务')}</div><h2>${tr('发布固定安排')}</h2>
-    <label class="form-field">${tr('任务名称')}<input id="repeatName" maxlength="120" required></label>
-    <label class="form-field">${tr('所属项目（可选）')}<select id="repeatProject"><option value="">${tr('不挂项目')}</option>${S.projects.filter(p=>p.status==='active').map(p=>`<option value="${escapeHTML(p.id)}">${escapeHTML(p.name)}</option>`).join('')}</select></label>
-    <fieldset class="member-checkboxes" id="repeatUsers"><legend>${tr('安排给（可多选）')}</legend>${users.map(u=>`<label><input type="checkbox" name="repeatUser" value="${escapeHTML(u.id)}"> ${escapeHTML(u.id)}</label>`).join('')}</fieldset>
-    <label class="form-field">${tr('周期')}<select id="repeatFreq"><option value="daily">${tr('每天')}</option><option value="weekly" selected>${tr('每周')}</option><option value="monthly">${tr('每月')}</option><option value="workdays">${tr('工作日')}</option><option value="dates">${tr('指定日期')}</option></select></label>
-    <label class="form-field" id="repeatEveryField">${tr('间隔')}<select id="repeatEvery"><option value="1">${tr('每 1 周')}</option><option value="2">${tr('每 2 周（双周）')}</option><option value="3">${tr('每 3 周')}</option><option value="4">${tr('每 4 周')}</option></select></label>
-    <fieldset class="member-checkboxes" id="repeatWeekdayFields"><legend>${tr('每周几执行')}</legend>${days.map((d,i)=>`<label><input type="checkbox" name="repeatWeekday" value="${i}" ${i<5?'checked':''}> ${d}</label>`).join('')}</fieldset>
+/* One form writes a fixed-task rule, new or existing: with a rule's id it
+   opens filled in and saves through repeat.update, so what can be set when
+   publishing can be changed afterwards. It is also a click handler, hence the
+   check that the argument is an id. */
+function fixedTask(repeatId){
+  const editing=typeof repeatId==='string'&&Boolean(repeatId);
+  const r=editing?(S.repeats||[]).find(x=>x.id===repeatId):null;
+  if(editing&&!r){toast(tr('这条固定任务已不存在'));return}
+  const picked=new Set(r?.assignees||[]);
+  const users=S.users.filter(u=>(u.active&&!u.admin)||picked.has(u.id)),days=REPEAT_DAY_NAMES;
+  const freq0=r?(r.frequency==='specific'?'dates':r.frequency||'weekly'):'weekly',every0=Math.max(1,Number(r?.every||1));
+  const weekdays0=r?(r.weekdays?.length?r.weekdays:r.start?[(new Date(`${r.start}T12:00:00`).getDay()+6)%7]:[]):[0,1,2,3,4];
+  const monthDay0=Math.min(31,Math.max(1,Number(r?.monthDay||1)));
+  const sel=on=>on?'selected':'';
+  const monthOptions=Array.from({length:31},(_,i)=>i+1).map(n=>`<option value="${n}" ${sel(n===monthDay0)}>${tr('{0} 号',n)}</option>`).join('');
+  const everyChoices=[[1,tr('每 1 周')],[2,tr('每 2 周（双周）')],[3,tr('每 3 周')],[4,tr('每 4 周')]];
+  if(freq0==='weekly'&&every0>4)everyChoices.push([every0,tr('每 {0} 周',every0)]);
+  /* The rule's own project stays in the list even after it has ended. */
+  const home=r?.projectId&&S.projects.find(p=>p.id===r.projectId);
+  const projects=S.projects.filter(p=>p.status==='active'||p.id===r?.projectId);
+  const projectOptions=projects.map(p=>`<option value="${escapeHTML(p.id)}" ${sel(p.id===r?.projectId)}>${escapeHTML(p.name)}</option>`).join('')
+    +(r?.projectId&&!home?`<option value="${escapeHTML(r.projectId)}" selected>${tr('项目已结束')}</option>`:'');
+  const freqOptions=[['daily',tr('每天')],['weekly',tr('每周')],['monthly',tr('每月')],['workdays',tr('工作日')],['dates',tr('指定日期')],
+    ...(freq0==='custom'?[['custom',tr('每 {0} 天',every0)]]:[])];
+  openModal(`<div class="eyebrow">${r?`${tr('固定任务')} · ${escapeHTML(r.name)}`:tr('Super Admin · 固定任务')}</div><h2>${r?tr('编辑固定安排'):tr('发布固定安排')}</h2>
+    <label class="form-field">${tr('任务名称')}<input id="repeatName" maxlength="120" required value="${escapeHTML(r?.name||'')}"></label>
+    <label class="form-field">${tr('任务描述')}<textarea id="repeatDesc">${escapeHTML(r?.desc||'')}</textarea></label>
+    <label class="form-field">${tr('所属项目（可选）')}<select id="repeatProject"><option value="">${tr('不挂项目')}</option>${projectOptions}</select></label>
+    <fieldset class="member-checkboxes" id="repeatUsers" data-draft-extra><legend>${tr('安排给（可多选）')}</legend>${users.map(u=>`<label title="${escapeHTML(u.id)}"><input type="checkbox" name="repeatUser" value="${escapeHTML(u.id)}" ${picked.has(u.id)?'checked':''}> ${escapeHTML(nameOf(u.id))}</label>`).join('')}</fieldset>
+    <label class="form-field">${tr('优先级')}<select id="repeatPriority">${['P0','P1','P2'].map(p=>`<option ${sel(p===(r?.priority||'P1'))}>${p}</option>`).join('')}</select></label>
+    <label class="form-field">${tr('周期')}<select id="repeatFreq">${freqOptions.map(([v,label])=>`<option value="${v}" ${sel(v===freq0)}>${label}</option>`).join('')}</select></label>
+    <label class="form-field" id="repeatEveryField">${tr('间隔')}<select id="repeatEvery">${everyChoices.map(([n,label])=>`<option value="${n}" ${sel(freq0==='weekly'&&n===every0)}>${label}</option>`).join('')}</select></label>
+    <fieldset class="member-checkboxes" id="repeatWeekdayFields" data-draft-extra><legend>${tr('每周几执行')}</legend>${days.map((d,i)=>`<label><input type="checkbox" name="repeatWeekday" value="${i}" ${weekdays0.includes(i)?'checked':''}> ${d}</label>`).join('')}</fieldset>
     <label class="form-field hidden" id="repeatMonthField">${tr('每月执行日')}<select id="repeatMonthDay">${monthOptions}</select></label>
-    <label class="form-field hidden" id="repeatDatesField">${tr('指定日期（逗号分隔）')}<input id="repeatDates" placeholder="2026-09-20, 2026-10-01"></label>
-    <label class="form-field">${tr('持续天数')}<input id="repeatSpan" type="number" min="1" max="30" value="1"></label>
-    <label class="form-field">${tr('开始日期')}<input id="repeatStart" type="date" max="${DATE_HORIZON}" value="${S.today}"></label>
-    <label class="form-field">${tr('结束日期（可留空）')}<input id="repeatEnd" type="date" max="${DATE_HORIZON}"></label>
-    <label class="form-field">${tr('开始时间')}<input id="repeatTime" type="time" value="09:00"></label>
-    <label class="form-field">${tr('每次时长')}<input id="repeatDuration" type="number" min="1" max="1440" value="30"></label>
-    <label class="form-field">${tr('本次挖空日期（可留空）')}<input id="repeatSkipDates" placeholder="2026-10-01, 2026-10-02"></label>
-    <div class="modal-footer"><button class="secondary-btn" id="cancelAction">${tr('取消')}</button><button class="primary-btn" id="confirmRepeat">${tr('保存固定任务')}</button></div>`);
-  draftForm('repeat.new', {title: tr('发布固定安排'), reopen: ['fixedTask'], submit: ['repeat.create']});
+    <label class="form-field hidden" id="repeatDatesField">${tr('指定日期（逗号分隔）')}<input id="repeatDates" placeholder="2026-09-20, 2026-10-01" value="${escapeHTML((r?.specificDates||[]).join(', '))}"></label>
+    <label class="form-field">${tr('持续天数')}<input id="repeatSpan" type="number" min="1" max="30" value="${Math.max(1,Number(r?.span||1))}"></label>
+    <label class="form-field">${tr('开始日期')}<input id="repeatStart" type="date" max="${DATE_HORIZON}" value="${escapeHTML(r?.start||S.today)}"></label>
+    <label class="form-field">${tr('结束日期（可留空）')}<input id="repeatEnd" type="date" max="${DATE_HORIZON}" value="${escapeHTML(r?.end||'')}"></label>
+    <label class="form-field">${tr('开始时间')}<input id="repeatTime" type="time" value="${escapeHTML(r?.time||'09:00')}"></label>
+    <label class="form-field">${tr('每次时长')}<input id="repeatDuration" type="number" min="1" max="1440" value="${Number(r?.duration)||30}"></label>
+    <label class="form-field">${tr('本次挖空日期（可留空）')}<input id="repeatSkipDates" placeholder="2026-10-01, 2026-10-02" value="${escapeHTML((r?.skipDates||[]).join(', '))}"></label>
+    <div class="modal-footer"><button class="secondary-btn" id="cancelAction">${tr('取消')}</button><button class="primary-btn" id="confirmRepeat">${r?tr('保存修改'):tr('保存固定任务')}</button></div>`);
   const sync=()=>{
     const freq=$('#repeatFreq').value;
     $('#repeatEveryField').classList.toggle('hidden',freq!=='weekly');
@@ -4454,16 +4639,29 @@ function fixedTask(){
     $('#repeatMonthField').classList.toggle('hidden',freq!=='monthly');
     $('#repeatDatesField').classList.toggle('hidden',freq!=='dates');
   };
-  $('#repeatFreq').onchange=sync;sync();
+  $('#repeatFreq').onchange=sync;
   $('#repeatStart').onchange=()=>$('#repeatEnd').min=$('#repeatStart').value;
-  /* Under a project only its members can take the task, and it ends with the project. */
-  const syncProject=()=>{const p=S.projects.find(x=>x.id===$('#repeatProject').value);$$('input[name="repeatUser"]').forEach(x=>{const out=Boolean(p)&&(p.members||{})[x.value]!=='accepted';if(out)x.checked=false;x.closest('label').classList.toggle('hidden',out)});$('#repeatEnd').max=p?.end&&p.end<DATE_HORIZON?p.end:DATE_HORIZON;if(p?.end&&$('#repeatEnd').value>p.end)$('#repeatEnd').value=p.end};
+  /* Under a project only its members can take the task, and it ends with the
+     project. Whoever already carries the rule stays listed, so opening the
+     form never drops anyone. */
+  const syncProject=()=>{const p=S.projects.find(x=>x.id===$('#repeatProject').value);$$('input[name="repeatUser"]').forEach(x=>{const out=Boolean(p)&&(p.members||{})[x.value]!=='accepted'&&!(p.id===r?.projectId&&picked.has(x.value));if(out)x.checked=false;x.closest('label').classList.toggle('hidden',out)});$('#repeatEnd').max=p?.end&&p.end<DATE_HORIZON?p.end:DATE_HORIZON;if(p?.end&&$('#repeatEnd').value>p.end)$('#repeatEnd').value=p.end};
   $('#repeatProject').onchange=syncProject;
   $('#cancelAction').onclick=closeModal;
+  /* The ticked people and weekdays are part of the draft, like the typed fields. */
+  const ticked=name=>$$(`input[name="${name}"]:checked`).map(x=>x.value);
+  const tick=(name,stored)=>{
+    let values;try{values=JSON.parse(stored)}catch(e){return}
+    if(Array.isArray(values))$$(`input[name="${name}"]`).forEach(x=>x.checked=values.includes(x.value));
+  };
+  draftForm(r?`repeat.edit:${r.id}`:'repeat.new',{title:r?tr('编辑固定安排'):tr('发布固定安排'),label:r?.name||'',
+    reopen:r?['fixedTask',r.id]:['fixedTask'],submit:[r?'repeat.update':'repeat.create'],
+    extra:()=>({_users:JSON.stringify(ticked('repeatUser')),_weekdays:JSON.stringify(ticked('repeatWeekday'))}),
+    restore:f=>{tick('repeatUser',f._users);tick('repeatWeekday',f._weekdays);sync();syncProject()}});
+  sync();syncProject();
   $('#confirmRepeat').onclick=async()=>{
     const freq=$('#repeatFreq').value;
-    const assignees=$$('input[name="repeatUser"]:checked').map(x=>x.value);
-    const weekdays=$$('input[name="repeatWeekday"]:checked').map(x=>Number(x.value));
+    const assignees=ticked('repeatUser');
+    const weekdays=ticked('repeatWeekday').map(Number);
     const dates=$('#repeatDates').value.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean);
     const skipDates=$('#repeatSkipDates').value.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean);
     if(!$('#repeatName').value.trim()||!assignees.length){toast(tr('请填写任务名称并选择成员'));return}
@@ -4472,12 +4670,17 @@ function fixedTask(){
     const start=$('#repeatStart').value,end=$('#repeatEnd').value;
     if(!start){toast(tr('请填写开始日期'));return}
     if(end&&end<start){toast(tr('结束日期不能早于开始日期'));return}
-    try{await act('repeat.create',{name:$('#repeatName').value,assignees,frequency:freq,
-      every:freq==='weekly'?Number($('#repeatEvery').value||1):1,
+    const data={name:$('#repeatName').value,desc:$('#repeatDesc').value,assignees,frequency:freq,
+      every:freq==='weekly'?Number($('#repeatEvery').value||1):freq==='custom'?every0:1,
       weekdays,monthDay:Number($('#repeatMonthDay').value||1),
       span:Math.max(1,Number($('#repeatSpan').value||1)),
       dates,start,end,time:$('#repeatTime').value,
-      duration:Number($('#repeatDuration').value),priority:'P1',skipDates,projectId:$('#repeatProject').value||null});closeModal()}catch(e){}};
+      duration:Number($('#repeatDuration').value),priority:$('#repeatPriority').value,skipDates,projectId:$('#repeatProject').value||null};
+    try{
+      if(r){await act('repeat.update',{id:r.id,...data},{quiet:true});closeModal();toast(tr('已保存，尚未开始的安排按新规则执行'))}
+      else{await act('repeat.create',data);closeModal()}
+    }catch(e){}
+  };
 }
 /* 使用教程 · 演示. Each demo is a miniature of the real screen that plays its
    steps in a loop while it is on screen. Elements say when they appear
@@ -4485,15 +4688,15 @@ function fixedTask(){
    fill (data-fill with --w); the step classes s1…sN switch them on. */
 const card=(prio,name,meta,state,attrs='',cls='')=>`<div class="dm-card${cls?' '+cls:''}"${attrs}><b class="dm-prio is-${prio.toLowerCase()}">${prio}</b><span class="dm-name">${name}</span><small>${meta}</small><em class="dm-state">${state}</em></div>`;
 const GUIDE_DEMOS={
-  'login':{steps:[tr('输入账户名和密码'),tr('点「进入工作台」'),tr('进入后点左上角的头像'),tr('账户菜单里改资料、改密码或切换账户')],html:`
+  'login':{steps:[tr('输入账户名和密码'),tr('点「进入工作台」'),tr('进入后点左下角的头像'),tr('账户菜单里进个人设置、切换账户或退出登录')],html:`
     <div class="dm-swap is-block">
       <div class="dm-pane dm-dialog" data-out="2"><h6>${tr('登录工作台')}</h6>
         <label>${tr('账户')}<i>linmo</i></label>
         <label data-point="0">${tr('密码')}<i>••••••••</i></label>
         <span class="dm-btn is-primary" data-point="1">${tr('进入工作台')}</span></div>
       <div class="dm-pane" data-in="2"><h6><span class="dm-avatar" data-point="2">${tr('林')}</span>${tr('林默 · 成员工作区')}</h6>
-        <div class="dm-menu" data-in="3"><span data-point="3">${tr('个人资料')}</span><span>${tr('修改密码')}</span><span>${tr('登录其他账户')}</span><span class="is-muted">${tr('退出登录')}</span></div>
-        <div class="dm-min" data-in="3"><b>${tr('个人资料')}</b><span>${tr('昵称 · 头像 · 个性签名（中文名由 superadmin 设置）')}</span></div></div>
+        <div class="dm-menu" data-in="3"><span data-point="3">${tr('个人设置')}</span><span>${tr('登录其他账户')}</span><span class="is-muted">${tr('退出登录')}</span></div>
+        <div class="dm-min" data-in="3"><b>${tr('个人设置')}</b><span>${tr('资料 · 界面语言 · 我的外观 · 修改密码')}</span></div></div>
     </div>`},
   'layout':{steps:[tr('左侧是主导航和快捷筛选，顶栏是常用入口'),tr('点「P0 重要任务」，今日任务只留下最紧急的'),tr('点导航顶部的箭头，导航收成只显示图标')],html:`
     <div class="dm-shell">
@@ -4760,10 +4963,10 @@ function guideDemoHTML(id){
    list, example, note, who. */
 const GUIDE=[
   {id:'start',title:tr('开始使用'),icon:'book-open',demo:'login',lead:tr('登录、三种角色和你自己的资料。'),parts:[
-    [tr('登录'),[tr('打开工作台，输入账户名和密码，点「进入工作台」。'),tr('登录状态保留 7 天；在别的设备登录不会挤掉当前设备。'),tr('同一浏览器登录过的账户会列在左上角账户菜单中，切换时仍需验证该账户密码。')]],
+    [tr('登录'),[tr('打开工作台，输入账户名和密码，点「进入工作台」。'),tr('登录状态保留 7 天；在别的设备登录不会挤掉当前设备。'),tr('同一浏览器登录过的账户会列在左下角头像的账户菜单中，切换时仍需验证该账户密码。')]],
     [tr('三种角色'),[tr('superadmin：系统所有者，负责系统配置、账户管理、审批与调度，不执行任务。'),tr('管理员：管理全部项目与任务、审批申请、查看成果库和账户列表，不执行任务。'),tr('普通成员：处理分给自己的任务，按所在规则组新建项目或任务，参与被加入的项目。')],'list'],
     [tr('三种角色能做什么'),[[tr('操作'), "superadmin", tr('管理员'), tr('普通成员')], [tr('执行任务、记录完成'), tr('不执行任务'), tr('不执行任务'), tr('仅分给自己的任务')], [tr('新建项目 / 任务'), tr('直接创建'), tr('直接创建'), tr('按所在规则组')], [tr('审批申请'), tr('可以'), tr('可以'), tr('项目 Owner 审批自己项目的申请')], [tr('查看全部已结项项目、账户列表'), tr('可以'), tr('可以'), tr('只看自己参与的已结项项目，看不到账户列表')], [tr('添加、停用账户或重置密码'), tr('可以'), tr('不可以'), tr('不可以')], [tr('规则组、删除账户'), tr('可以'), tr('不可以'), tr('看不到')]],"table"],
-    [tr('你的资料'),[tr('点左上角的头像打开账户菜单。'),tr('「个人资料」里可以改昵称、头像（选择图片 / 移除）和个性签名；中文名由 superadmin 设置。'),tr('「修改密码」需要输入当前密码，新密码至少 6 位，改完后其他设备会退出登录。'),tr('「登录其他账户」切换到另一个账户；「退出登录」结束本设备的登录。')]],
+    [tr('个人设置'),[tr('左下角是你的账户：点头像打开账户菜单，点旁边的齿轮进入「个人设置」。'),tr('「资料」里点「编辑资料」改昵称、头像（选择图片 / 移除）和个性签名；中文名由 superadmin 设置。'),tr('「语言与外观」里选界面语言和自己的主题、配色；两样都保存在账户上，换一台设备登录也一样，同一台电脑上的其他账户不受影响。'),tr('「修改密码」需要输入当前密码，新密码至少 6 位，改完后其他设备会退出登录。'),tr('账户菜单里的「登录其他账户」切换到另一个账户；「退出登录」结束本设备的登录。')]],
     [tr('第一次进来'),[tr('第一次登录会自动开始约 3 分钟的导览，逐个点亮界面上的主要入口；标着「试一试」的步骤可以直接点一下看效果。'),tr('之后随时可以在「使用教程」页顶部点「开始导览」重看。')],'list'],
     [tr('常见问题'),[[tr('忘记密码怎么办？'), tr('请 superadmin 在「账户管理」里为你重置密码，登录后再到「修改密码」换成自己的。')], [tr('为什么我的中文名改不了？'), tr('中文名用在日报、成员列表等正式场合，由 superadmin 统一设置；你可以改昵称。')], [tr('换了电脑要重新登录吗？'), tr('要。每台设备单独登录，登录状态保留 7 天；改密码后所有设备都需要重新登录。')]],"faq"],
   ]},
@@ -4808,10 +5011,10 @@ const GUIDE=[
   {id:'repeats',title:tr('固定任务'),icon:'repeat',demo:'repeat',lead:tr('每天、每周或每月都要做的事，定一次规则自动生成。'),parts:[
     [tr('制定规则'),[tr('在项目空间点「制定固定任务」，或新建任务时选「固定任务」。'),tr('所属项目可选，选「不挂项目」就是个人或团队的例行事项。'),tr('「安排给」可以多选，每人各生成一份。'),tr('周期可选：每天、工作日、每周（可设每 1–4 周一次和每周几执行）、每月（设执行日，月份天数不够时取最后一天）、指定日期。'),tr('再填时间、预计时长、优先级和可选的结束日期，点「保存固定任务」。')]],
     [tr('周期怎么选'),[[tr('周期'), tr('适合'), tr('要再填')], [tr('每天'), tr('每日站会、日检'), tr('无')], [tr('工作日'), tr('只在周一到周五做的事'), tr('无')], [tr('每周'), tr('周会、周报'), tr('每 1–4 周一次，以及每周几')], [tr('每月'), tr('月报、对账'), tr('每月几号；当月没有这一天时取最后一天')], [tr('指定日期'), tr('不规律的几次'), tr('日期列表，用逗号分隔')]],"table"],
-    [tr('之后'),[tr('系统按规则预生成未来半年的任务，调度器每天继续补齐；可排期上限随今天滚动到两年后。'),tr('某一次不需要做时，在规则里点「挖空本次」跳过那一天。'),tr('停用规则后不再生成新的任务，已经生成的保留。')],'list'],
+    [tr('之后'),[tr('系统按规则预生成未来半年的任务，调度器每天继续补齐；可排期上限随今天滚动到两年后。'),tr('某一次不需要做时，在规则里点「挖空本次」跳过那一天。'),tr('规则要改时点「编辑」（规则列表、项目空间和某一次任务的详情里都有）：名称、安排给谁、周期和时间都能改。还没开始的安排从今天起按新规则走，已经开始或完成的不动。'),tr('点「暂停」后，还没开始的安排从明天起撤下日历，已经开始或完成的保留；点「启用」恢复。')],'list'],
     [tr('递延合并'),[tr('「系统设置 → 日程 → 固定任务递延合并」开启时，同一条规则连续几期没做完会合成一张卡，标着「N 期」。'),tr('点一次「完成全部 N 期」即可全部结清；原始记录都保留。')],'list'],
     [tr('例子'),[tr('团队晨会定为每周一、三、五 09:30、15 分钟，安排给林默和周一。保存后两人的日程里都排上了之后半年的晨会；国庆那周的周三不开，就在规则里挖空那一天。')],'example'],
-    [tr('常见问题'),[[tr('「持续天数」是什么？'), tr('每一次任务跨几天，1 到 30。比如每月 1 号开始、持续 3 天的对账。')], [tr('挂在项目下有什么不同？'), tr('只能安排给项目成员，结束日期不会晚于项目截止日期。')], [tr('停用以后已有的任务会消失吗？'), tr('不会。停用只是不再生成新的任务。')]],"faq"],
+    [tr('常见问题'),[[tr('「持续天数」是什么？'), tr('每一次任务跨几天，1 到 30。比如每月 1 号开始、持续 3 天的对账。')], [tr('挂在项目下有什么不同？'), tr('只能安排给项目成员，结束日期不会晚于项目截止日期。')], [tr('暂停以后已有的任务会消失吗？'), tr('已经开始或完成的保留；还没开始的从明天起撤下，启用后重新排上。')], [tr('改了规则，已经排好的任务会变吗？'), tr('还没开始的会跟着变；已经开始、完成或单独调整过的那几次保持原样。')]],"faq"],
   ],extraDemo:'stack'},
   {id:'projects',title:tr('项目空间'),icon:'folder',demo:'tree',lead:tr('左边是目录，中间是项目，项目里是任务、会议和文件。'),parts:[
     [tr('目录'),[tr('「全部项目」列出你能看到的所有项目。'),tr('管理员可以点目录标题旁的 + 新建文件夹，点文件夹右侧的铅笔重命名或删除；删除文件夹不会删除里面的项目。'),tr('有权限的人可以拖动文件夹和项目调整顺序，把项目拖到文件夹上就放进去。'),tr('点项目左侧的箭头展开，能直接看到它的会议和文件；点会议打开会议，点文件下载。'),tr('选中的行有一块底色，换选时这块底色会滑到新的位置。目录调窄时只列文件夹和项目，收起时只剩图标。')],'list'],
@@ -4893,8 +5096,7 @@ const GUIDE=[
     [tr('三种权限组'),[[tr('权限组'), tr('适合')], ["superadmin", tr('系统所有者，通常只有一位')], [tr('管理员'), tr('负责审批和项目管理，可查看账户列表')], [tr('普通用户'), tr('团队成员，按规则组新建项目和任务')]],"table"],
     [tr('注意'),[tr('删除账户仅限 superadmin，且不可撤销，需要输入账户名确认；仍负责进行中项目或有未完成任务的账户不能删除，要先转交。')],'note'],
   ]},
-  {id:'settings',title:tr('系统设置'),icon:'settings',demo:'rules',lead:tr('个人偏好每个人都有；其余是对全体成员生效的规则，仅管理员可见。'),parts:[
-    [tr('个人偏好'),[tr('界面语言：简体中文或 English，跟着账户走。'),tr('我的外观：跟随团队，或选自己的主题和配色，只在这个浏览器里生效。')],'list'],
+  {id:'settings',title:tr('系统设置'),icon:'settings',demo:'rules',lead:tr('对全体成员生效的规则，仅管理员可见；每个人自己的语言和外观在「个人设置」里。'),parts:[
     [tr('查找设置'),[tr('左侧按类别跳转，顶部搜索框可以直接搜设置项。'),tr('改过默认值的设置左侧有一条竖线，点「恢复默认」改回。')],'list'],
     [tr('成员与权限'),[tr('规则组分别设定项目和任务的创建方式（直接创建、需要审批或不允许），以及 AI 助手的使用范围（关闭、查询与规划或可代为操作）。'),tr('点「新建规则组」创建新组并选择成员；没分到任何组的成员按「默认规则」。'),tr('「账户与权限组」进入账户管理。')],'list'],
     [tr('日程'),[tr('每周从哪天开始：影响周视图、档案室的周范围和周报。'),tr('固定任务递延合并：开启后同一固定任务没做完的几期合成一张卡。')],'list'],
@@ -4963,6 +5165,7 @@ const TOUR=[
     target:'#agentPlanBtn, #agentForm',demo:'assistant',title:tr('规划模式'),body:tr('说一句要安排的事，助手起草几张任务卡片：谁、哪天、多久。你逐张检查后接受，确认前不会改动任何数据。')},
   {ch:tr('助手'),target:'#pipBtn',demo:'widget',title:tr('桌面小组件'),body:tr('悬浮在桌面最前面的今日待办和番茄钟，勾选就记为完成。')},
   {ch:tr('助手'),target:'#searchBtn',demo:'search',title:tr('搜索与快捷键'),body:tr('按 [[/]] 搜任务和项目，[[N]] 新建任务，[[?]] 查看全部快捷键。')},
+  {ch:tr('设置'),target:'.workspace-slot',title:tr('账户与个人设置'),body:tr('点头像切换账户或退出登录；点齿轮打开「个人设置」，改资料、界面语言、自己的外观和密码。语言和外观跟着账户走，换一台设备也一样。')},
   {ch:tr('设置'),view:'settings',admin:true,target:'#settingsNav',demo:'rules',title:tr('系统设置'),body:tr('规则组决定谁能直接创建、谁要审批；还有日程、补报、会议纪要提示词和 AI 模型，修改对全员生效。')},
   {ch:tr('完成'),target:'.nav-item[data-view="guide"]',title:tr('就这些'),body:tr('每个功能的详细说明和演示都在「使用教程」里，按 [[H]] 打开；也可以在那里重新开始这段导览。')},
 ];
@@ -5939,6 +6142,12 @@ function openSearch(){openModal(`<div class="eyebrow">${tr('工作台搜索')}</
 $$('.nav-item').forEach(b=>b.onclick=()=>b.dataset.view==='today'?openToday():switchView(b.dataset.view));
 translateStatic(document.body);
 window.addEventListener('beforeunload',e=>{if(meetingLive.session||meetingLive.active||$('#meetingEditor')?.dataset?.dirty==='true'){e.preventDefault();e.returnValue=''}});
+$('#personalSettingsBtn')?.addEventListener('click',()=>{toggleAccountMenu(false);switchView('personal')});
+$$('#personalView [data-personal-go]').forEach(row=>{
+  const go=()=>({password:changeOwnPassword,desktop:connectDesktopApp})[row.dataset.personalGo]?.();
+  row.onclick=go;row.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}};
+});
+$('#personalLogoutBtn')?.addEventListener('click',()=>signOutTo(''));
 $('#workspaceSwitcher')?.addEventListener('click',()=>toggleAccountMenu());
 $('#workspaceSwitcher')?.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggleAccountMenu()}});
 document.addEventListener('click',e=>{
@@ -5948,6 +6157,24 @@ document.addEventListener('click',e=>{
   toggleAccountMenu(false);
 });
 document.addEventListener('keydown',e=>{if(e.key==='Escape')toggleAccountMenu(false)});
+/* 浮层 wiring: a <details> menu floats as it opens, every floating panel
+   follows the page as it scrolls or resizes, and a menu left open closes on a
+   click elsewhere, on its own item, or on Esc (which goes back to its button). */
+document.addEventListener('toggle',e=>{if(e.target?.matches?.(MENU_DETAILS))syncDetailMenu(e.target)},true);
+document.addEventListener('click',e=>{
+  const menu=e.target.closest?.(MENU_DETAILS);
+  if(!menu){closeDetailMenus();return}
+  if(e.target.closest('.space-file-options button'))menu.open=false;
+});
+document.addEventListener('keydown',e=>{
+  const menu=e.key==='Escape'&&$$(MENU_DETAILS).find(d=>d.open);if(!menu)return;
+  e.preventDefault();e.stopPropagation();menu.open=false;menu.querySelector('summary')?.focus();
+},true);
+window.addEventListener('resize',floatReflow);
+document.addEventListener('scroll',e=>{
+  if(!FLOATS.size||e.target?.closest?.('.is-floating'))return;
+  floatReflow();
+},{capture:true,passive:true});
 /* A file dropped where nothing takes it is not opened in place of the app. */
 document.addEventListener('dragover',e=>{if(!e.defaultPrevented&&dropWouldLeave(e)){e.preventDefault();e.dataTransfer.dropEffect='none'}});
 document.addEventListener('drop',e=>{if(!e.defaultPrevented&&dropWouldLeave(e))e.preventDefault()});
@@ -6523,10 +6750,11 @@ function agentToggleModelMenu(open){
   const menu=$('#agentModelMenu'),cfg=agentServerConfig||{};if(!menu)return;
   const models=cfg.models||[],show=open??menu.classList.contains('hidden');
   $('#agentModelChip')?.setAttribute('aria-expanded',String(Boolean(show&&S.user?.admin&&cfg.configured&&models.length>1)));
-  if(!show||!S.user?.admin||!cfg.configured||models.length<2){menu.classList.add('hidden');return}
+  if(!show||!S.user?.admin||!cfg.configured||models.length<2){floatClose(menu);menu.classList.add('hidden');return}
   menu.innerHTML=models.map(m=>`<button type="button" role="option" class="agent-model-opt${m===cfg.model?' is-on':''}" `
     +`aria-selected="${m===cfg.model}" data-model="${escapeHTML(m)}">${escapeHTML(m)}</button>`).join('');
   menu.classList.remove('hidden');
+  floatOpen(menu,$('#agentModelChip'),{align:'end',width:()=>360,onLost:()=>agentToggleModelMenu(false)});
   menu.querySelectorAll('[data-model]').forEach(b=>b.onclick=async()=>{
     agentToggleModelMenu(false);if(b.dataset.model===cfg.model)return;
     try{agentServerConfig=await api('/api/action',{action:'agent.config.model',data:{model:b.dataset.model}});renderAgentModelChip();
@@ -7870,13 +8098,17 @@ function chatMentionCandidates(query){
 function renderChatMentionMenu(){
   const menu=$('#chatMentionMenu');if(!menu)return;
   const list=chatMentionQuery===null?[]:chatMentionCandidates(chatMentionQuery);
-  if(!list.length){menu.classList.add('hidden');menu.innerHTML='';return}
+  if(!list.length){floatClose(menu);menu.classList.add('hidden');menu.innerHTML='';return}
   if(chatMentionIndex>=list.length)chatMentionIndex=0;
   menu.innerHTML=list.map((u,i)=>`<button type="button" role="option" aria-selected="${i===chatMentionIndex}" class="chat-mention-option ${u.every?'is-everyone':''} ${i===chatMentionIndex?'is-on':''}" data-id="${escapeHTML(u.id)}">`
     +(u.every?icon('users'):avatarHTML(u.id))
     +`<span class="chat-mention-name">${escapeHTML(u.name||u.displayName||u.id)}</span>`
     +`<small>${escapeHTML(u.every?tr('通知全体成员'):u.id)}</small></button>`).join('');
   menu.classList.remove('hidden');
+  /* Above the composer and as wide as it, whatever the room holds above. */
+  floatOpen(menu,$('#chatForm'),{side:'top',align:'start',inset:12,width:a=>a.width-24,
+    onLost:()=>{chatMentionQuery=null;renderChatMentionMenu()}});
+  menu.querySelector('.chat-mention-option.is-on')?.scrollIntoView?.({block:'nearest'});
   $$('#chatMentionMenu .chat-mention-option').forEach(b=>b.onclick=()=>chatApplyMention(b.dataset.id));
 }
 function chatApplyMention(id){
