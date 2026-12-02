@@ -833,6 +833,18 @@ test('@所有人 is a broadcast sentinel rather than an account id', () => {
 /* The conversation list sits past the sandbox cut-off, so its renderer is
    lifted out of the source and run inside the sandbox — that way it uses the
    real icon(), escapeHTML() and chatChannelList() rather than stubs. */
+test('the @ picker in a project room only offers people who can open that room', () => {
+  const a = app();
+  a.run(`S.user={id:'wang00'};S.users=[{id:'superadmin',admin:1,active:1},{id:'wang00',active:1},
+         {id:'he01',displayName:'何雨',active:1},{id:'li02',displayName:'李二',active:1},{id:'zhao03',displayName:'赵三',active:1}];
+         S.projects=[{id:'live1',name:'市场周报',status:'active',owner:'wang00',creator:'zhao03',members:{he01:'accepted',li02:'pending'}}];`);
+  a.run(`var chatChannel='live1';const CHAT_EVERYONE=${JSON.stringify(CHAT_EVERYONE)};` + liftFunction('chatMentionCandidates'));
+  const ids = () => JSON.parse(a.run('JSON.stringify(chatMentionCandidates("").map(u=>u.id))'));
+  assert.deepEqual(ids(), [CHAT_EVERYONE, 'superadmin', 'he01', 'zhao03'], '未接受邀请的人进不了项目频道，不该出现在候选里');
+  a.run("chatChannel='general'");
+  assert.deepEqual(ids(), [CHAT_EVERYONE, 'superadmin', 'he01', 'li02', 'zhao03'], '团队频道仍然可以 @ 任何人');
+});
+
 const CHAT_SIDE_SOURCE = ['chatChannelList', 'chatChannelUnread', 'chatClock', 'chatListTime',
                           'chatChannelMark', 'chatPreviewText', 'renderChatCurrent',
                           'renderChatChannels']
@@ -1472,7 +1484,7 @@ test('the project space lists folders on the left and opens a project with its b
 
 function planningApp(){
   const a=app();
-  a.run(source.slice(source.indexOf('const AGENT_CONFIG_KEY'),source.indexOf('const CHAT_POLL_MS')));
+  a.run(source.slice(source.indexOf('const TRANSCRIBE_ENDPOINT'),source.indexOf('const CHAT_POLL_MS')));
   a.run(`S.today='2026-11-03';S.user={id:'superadmin',admin:1};S.users=[
     {id:'superadmin',admin:1,active:1},{id:'test001',active:1},{id:'test002',active:1}];
     planRender=()=>{};agentUpdateBusy=()=>{};toast=()=>{};`);

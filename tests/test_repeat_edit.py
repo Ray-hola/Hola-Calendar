@@ -35,6 +35,12 @@ class RepeatEditTests(unittest.TestCase):
     def notices(self, user):
         return [n['body'] for n in self.store.all('notifications') if n['to'] == user and n['title'] == '固定安排调整']
 
+    def test_editing_cannot_add_an_admin_to_a_rule_outside_a_project(self):
+        with self.assertRaises(Problem) as caught:
+            self.store.action(self.admin, 'repeat.update', {'id': self.rule['id'], 'assignees': ['test001', 'superadmin']})
+        self.assertIn('管理员账号不执行任务', caught.exception.message)
+        self.assertEqual(self.store.get('repeats', self.rule['id'])['assignees'], ['test001', 'test002'])
+
     def test_name_time_length_and_priority_reach_the_untouched_occurrences(self):
         self.assertEqual(len(self.occurrences('test001')), 7)
         self.store.action(self.admin, 'repeat.update', {

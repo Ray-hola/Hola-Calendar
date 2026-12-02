@@ -279,6 +279,15 @@ def required(data, key):
         raise Problem(400, f'请填写 {key}')
     return value
 
+def mask_key(key):
+    """An API key as the settings pages may show it: never a short key
+    verbatim, otherwise only the last four characters, so an operator can tell
+    which key is configured without the credential reaching the browser."""
+    key = str(key or '')
+    if len(key) <= 4:
+        return '•' * len(key)
+    return '•' * (len(key) - 4) + key[-4:]
+
 PREVIEW_TEXT = ('.txt', '.md', '.csv', '.log', '.json')
 
 def preview_type(name, raw):
@@ -558,7 +567,8 @@ class Store:
             'model': str(value.get('model') or '') if is_admin else '',
             'language': str(value.get('language') or 'zh') if is_admin else '',
             'apiKeySet': bool(key),
-            'apiKeyMasked': (('•' * len(key)) if len(key) <= 4 else ('•' * (len(key) - 4) + key[-4:])) if key else '',
+            # Like the endpoint and the model, the key's tail is for operators.
+            'apiKeyMasked': mask_key(key) if is_admin else '',
             'updatedAt': self._asr_record().get('updatedAt'),
         }
 
@@ -871,9 +881,8 @@ class Store:
     def ai_settings(self, user):
         """What the AI page shows: sources without keys, and each scene's choice."""
         self.admin(user)
-        mask = lambda key: (('•' * len(key)) if len(key) <= 4 else ('•' * (len(key) - 4) + key[-4:])) if key else ''
         explicit = self.ai_scenes()
-        return {'sources': [{k: v for k, v in s.items() if k != 'apiKey'} | {'apiKeySet': bool(s.get('apiKey')), 'apiKeyMasked': mask(str(s.get('apiKey') or ''))}
+        return {'sources': [{k: v for k, v in s.items() if k != 'apiKey'} | {'apiKeySet': bool(s.get('apiKey')), 'apiKeyMasked': mask_key(s.get('apiKey'))}
                             for s in self.ai_sources()],
                 'scenes': {k: {**self.scene_choice(k), 'explicit': k in explicit,
                                'follows': k in ('plan', 'minutes') and k not in explicit} for k in AI_SCENES},
@@ -993,10 +1002,8 @@ class Store:
             'contextChars': self.context_budget() if is_admin else None,
 
             'apiKeySet': bool(key),
-            # Never echo a short key verbatim.  For normal keys keep only the
-            # final four characters so the operator can recognise which key is
-            # configured without exposing the credential to the browser.
-            'apiKeyMasked': (('•' * len(key)) if len(key) <= 4 else ('•' * (len(key) - 4) + key[-4:])) if key else '',
+            # Like the endpoint and the model, the key's tail is for operators.
+            'apiKeyMasked': mask_key(key) if is_admin else '',
             'updatedAt': self._llm_record().get('updatedAt'),
         }
 
@@ -3496,6 +3503,14 @@ class Store:
         if len(body) > 1000:
             raise Problem(400, '单条消息不能超过 1000 字')
         channel = self.chat_scope(user, data, writing=True)
+        # A notice names the room and quotes the message, so it only goes to
+        # people who can open that room: everyone for a standing channel, the
+        # workspace's own members for a project.
+        project = None
+        if not any(cid == channel for cid, _ in CHAT_CHANNELS):
+            project = next((p for p in self.all('projects') if p['id'] == channel), None)
+        audience = [u['id'] for u in self.users() if u['active'] and u['id'] != user['id']
+                    and (not project or self.chat_can_open(u, project))]
         # The mentions travel with the message so the notice does not depend on
         # parsing the text back into accounts later.
         mentions = []
@@ -3505,9 +3520,7 @@ class Store:
             if target == CHAT_EVERYONE:
                 everyone = True
                 continue
-            if target == user['id'] or target in mentions:
-                continue
-            if not any(u['id'] == target and u['active'] for u in self.users()):
+            if target in mentions or target not in audience:
                 continue
             mentions.append(target)
         if everyone:
@@ -3517,11 +3530,10 @@ class Store:
         self.put('messages', message)
         where = '「%s」' % self.chat_channel_name(channel)
         if everyone:
-            # A broadcast goes to the whole team, so naming someone as well
-            # would only send them the same notice twice.
-            targets = [u['id'] for u in self.users() if u['active'] and u['id'] != user['id']]
+            # A broadcast goes to everyone in the room, so naming someone as
+            # well would only send them the same notice twice.
             line = '%s 在%s里 @ 了所有人：%s' % (self.display_name(user['id']), where, body[:60])
-            for target in targets:
+            for target in audience:
                 self.notify(target, '有人在沟通区 @ 了所有人', line,
                             'chat_mention', message['id'], channel=channel)
         else:
@@ -3580,15 +3592,19 @@ class Store:
         book = self.chat_settings('chat-read').get(user['id'], '')
         read_at = lambda channel: str(book.get(channel) or '') if isinstance(book, dict) else str(book or '')
         by_channel = {}
-        for channel in self.chat_visible_channels(user):
+        rooms = self.chat_visible_channels(user)
+        for channel in rooms:
             unread = self.db.execute(
                 f"SELECT count(*) FROM messages WHERE {CHAT_CHANNEL_SQL}=? "
                 "AND COALESCE(json_extract(data,'$.createdAt'),'')>? AND COALESCE(json_extract(data,'$.author'),'')<>?",
                 (channel, read_at(channel), user['id'])).fetchone()[0]
             if unread:
                 by_channel[channel] = unread
-        total = self.db.execute('SELECT count(*) FROM messages').fetchone()[0]
-        newest = self.db.execute('SELECT data FROM messages ORDER BY rowid DESC LIMIT 1').fetchone()
+        # The total and the newest message are counted over the same rooms as
+        # the badge: a workspace this account cannot open leaves no trace here.
+        inside = f"{CHAT_CHANNEL_SQL} IN ({','.join('?' * len(rooms))})"
+        total = self.db.execute(f'SELECT count(*) FROM messages WHERE {inside}', rooms).fetchone()[0]
+        newest = self.db.execute(f'SELECT data FROM messages WHERE {inside} ORDER BY rowid DESC LIMIT 1', rooms).fetchone()
         last = json.loads(newest['data']) if newest else {}
         return {'count': total, 'unread': sum(by_channel.values()),
                 'byChannel': by_channel,
@@ -3876,12 +3892,16 @@ class Store:
                 if item in known and item not in clean:clean.append(item)
             self.put('settings',{'id':'account_order','value':clean,'updatedAt':timestamp()})
             return {'order':clean}
-        if action=='account.role':
+        if action in ('account.role','account.admin'):
             # superadmin-only: move an account between the superadmin, admin and
             # member groups without touching its data or password.
             self.superadmin(user)
             target=str(d.get('id') or '').strip()
-            role=str(d.get('role') or '').strip()
+            if action=='account.admin':
+                # Backwards-compatible alias for granting/revoking the superadmin group.
+                role='superadmin' if bool(d.get('admin')) else 'member'
+            else:
+                role=str(d.get('role') or '').strip()
             if role not in ('superadmin','admin','member'):
                 raise Problem(400,'角色无效')
             if target==user['id'] and role!=user.get('role'):
@@ -3892,20 +3912,7 @@ class Store:
                 others=self.db.execute("SELECT COUNT(*) AS n FROM users WHERE role='superadmin' AND active=1 AND id<>?",(target,)).fetchone()['n']
                 if others==0:raise Problem(400,'不能撤销最后一个 superadmin')
             self.db.execute('UPDATE users SET admin=?,role=? WHERE id=?',(int(role in ('superadmin','admin')),role,target))
-            self.audit(user['id'],'account.role',{'target':target,'role':role})
-            return
-        if action=='account.admin':
-            # Backwards-compatible alias for granting/revoking the superadmin group.
-            self.superadmin(user)
-            target=str(d.get('id') or '').strip()
-            row=self.db.execute('SELECT role,active FROM users WHERE id=?',(target,)).fetchone()
-            if not row:raise Problem(404,'账户不存在')
-            role='superadmin' if bool(d.get('admin')) else 'member'
-            if row['role']=='superadmin' and role!='superadmin':
-                others=self.db.execute("SELECT COUNT(*) AS n FROM users WHERE role='superadmin' AND active=1 AND id<>?",(target,)).fetchone()['n']
-                if others==0:raise Problem(400,'不能撤销最后一个 superadmin')
-            self.db.execute('UPDATE users SET admin=?,role=? WHERE id=?',(int(role in ('superadmin','admin')),role,target))
-            self.audit(user['id'],'account.admin',{'target':target,'role':role})
+            self.audit(user['id'],action,{'target':target,'role':role})
             return
         if action=='account.delete':
             # Destructive and irreversible, superadmin-only, with the same typed
@@ -4513,8 +4520,10 @@ class Store:
         if action=='repeat.create':
             self.admin(user);assignees=d.get('assignees',[])
             if not assignees:raise Problem(400,'请选择接收固定安排的成员')
-            for a in assignees:self.user(a)
             pid=d.get('projectId') or None
+            for a in assignees:
+                # Outside a project a fixed task follows the rule for a one-off one.
+                if self.user(a)['admin'] and not pid:raise Problem(400,'管理员账号不执行任务，固定任务请安排给成员')
             if pid:self.repeat_project(pid,assignees)
             start=valid_date(d.get('start'));end=valid_date(d['end']) if d.get('end') else None
             if end and end<start:raise Problem(400,'结束日期不能早于开始日期')
@@ -4601,8 +4610,11 @@ class Store:
                     people=d.get('assignees') or []
                     if not isinstance(people,list) or not people:raise Problem(400,'请选择接收固定安排的成员')
                     people=list(dict.fromkeys(str(a) for a in people))
-                    for a in people:self.user(a)
                     stays=r.get('projectId') if 'projectId' not in d else (d['projectId'] or None)
+                    for a in people:
+                        # Someone already on the rule stays editable; nobody new joins against the rule.
+                        if self.user(a)['admin'] and not stays and a not in r['assignees']:
+                            raise Problem(400,'管理员账号不执行任务，固定任务请安排给成员')
                     if stays and stays==r.get('projectId'):
                         home=self.get('projects',stays)
                         for a in people:

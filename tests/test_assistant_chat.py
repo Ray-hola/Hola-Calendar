@@ -290,6 +290,8 @@ class SpeechToTextTests(unittest.TestCase):
         self.assertTrue(admin_view['apiKeySet'])
         self.assertNotIn('secret-key', json.dumps(admin_view, ensure_ascii=False))
         self.assertEqual(member_view['baseUrl'], '', '普通成员不需要看到转写地址')
+        self.assertTrue(admin_view['apiKeyMasked'])
+        self.assertEqual(member_view['apiKeyMasked'], '', '密钥尾号和长度也只给管理员')
 
     def test_workbench_dictation_is_available_when_ai_assistant_is_off(self):
         self.configure()

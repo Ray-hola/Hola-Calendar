@@ -181,6 +181,14 @@ class RepeatFeatureTests(unittest.TestCase):
                 self.store.action(mate, payload['action'], payload['data'])
         self.assertEqual(self.store.user('superadmin')['role'], 'superadmin')
 
+    def test_a_fixed_task_outside_a_project_is_not_handed_to_an_admin(self):
+        with self.assertRaises(Problem) as caught:
+            self.store.action(self.admin, 'repeat.create', {
+                'name': '巡检', 'assignees': ['test001', 'superadmin'],
+                'start': self.today.isoformat(), 'frequency': 'daily'})
+        self.assertIn('管理员账号不执行任务', caught.exception.message)
+        self.assertEqual(self.store.all('repeats'), [])
+
     def test_multiple_superadmins_and_last_admin_protection(self):
         with self.assertRaises(Problem):
             self.store.action(self.member, 'account.admin', {'id': 'test001', 'admin': True})
@@ -196,6 +204,13 @@ class RepeatFeatureTests(unittest.TestCase):
         # Demotion is allowed while another active superadmin remains.
         self.store.action(self.admin, 'account.admin', {'id': 'test001', 'admin': False})
         self.assertFalse(self.store.user('test001')['admin'])
+        # The old alias follows the same rules as account.role: nobody changes their own group.
+        self.store.action(self.admin, 'account.admin', {'id': 'test001', 'admin': True})
+        with self.assertRaises(Problem) as caught:
+            self.store.action(self.admin, 'account.admin', {'id': 'superadmin', 'admin': False})
+        self.assertIn('自己', caught.exception.message)
+        self.assertEqual(self.store.user('superadmin')['role'], 'superadmin')
+        self.store.action(self.admin, 'account.admin', {'id': 'test001', 'admin': False})
         # The final active superadmin cannot be demoted or disabled.
         with self.assertRaises(Problem):
             self.store.action(self.store.user('superadmin'), 'account.admin', {'id': 'superadmin', 'admin': False})
@@ -273,7 +288,11 @@ class RepeatFeatureTests(unittest.TestCase):
         self.assertNotIn('apiKey', cfg)
         # The persisted record is private to the server and never appears in
         # the browser-safe config response or audit details.
-        self.assertEqual(self.store.action(self.member, 'agent.config.get', {})['apiKeyMasked'], '•••••••••••1234')
+        self.assertEqual(self.store.action(self.admin, 'agent.config.get', {})['apiKeyMasked'], '•••••••••••1234')
+        # A member learns that a key is set, not what it ends with or how long it is.
+        member_view = self.store.action(self.member, 'agent.config.get', {})
+        self.assertTrue(member_view['apiKeySet'])
+        self.assertEqual(member_view['apiKeyMasked'], '')
         self.assertFalse(any('secret-key-1234' in str(a) for a in self.store.all('audit')))
 
     def test_opencode_go_preset_uses_compatible_endpoint_and_hides_selection_from_members(self):
