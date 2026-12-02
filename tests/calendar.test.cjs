@@ -1482,6 +1482,21 @@ test('the project space lists folders on the left and opens a project with its b
   assert.equal(a.run('UI.space'), '', '项目不可见后回到全部项目');
 });
 
+test('the assistant shows its AI settings button to every admin, not only superadmin', () => {
+  const a = app();
+  const hidden = {};
+  const element = id => ({classList: {toggle: (name, on) => { if (name === 'hidden') hidden[id] = on; }}, set innerHTML(_) {}});
+  const elements = {'#agentCapability': element('cap'), '#agentConfigBtn': element('btn')};
+  a.context.document = {querySelector: s => elements[s] || null, querySelectorAll: () => []};
+  a.run(liftFunction('renderAgentCapability') + ';renderAgentModelChip=()=>{};');
+  for (const [user, role, expected] of [[{id: 'superadmin', admin: 1}, 'superadmin', false],
+                                        [{id: 'lead', admin: 1}, 'admin', false],
+                                        [{id: 'wang00'}, 'member', true]]) {
+    a.run(`S.user=${JSON.stringify(user)};S.agentCapabilities={role:${JSON.stringify(role)},mode:'operator'};renderAgentCapability()`);
+    assert.equal(hidden.btn, expected, role + ' 的设置按钮');
+  }
+});
+
 function planningApp(){
   const a=app();
   a.run(source.slice(source.indexOf('const TRANSCRIBE_ENDPOINT'),source.indexOf('const CHAT_POLL_MS')));
