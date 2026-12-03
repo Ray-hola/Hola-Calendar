@@ -6781,7 +6781,7 @@ async function agentRequest(messages,planning=false){
   const controller=new AbortController();agentState.controller=controller;
   try{
     const parentMessageId=[...agentState.messages].reverse().find(m=>m.role==='assistant'&&m.id)?.id;
-    const data=await api('/api/agent/chat',{messages,sessionId:agentState.sessionId,planning,parentMessageId,runGoal:agentState.runGoal||''},{signal:controller.signal});
+    const data=await api('/api/agent/chat',{messages,sessionId:agentState.sessionId,planning,lang:LANG,parentMessageId,runGoal:agentState.runGoal||''},{signal:controller.signal});
     agentState.lastTools=Array.isArray(data.tools)?data.tools:[];agentState.lastMessageId=data.messageId||null;
     const asked=[...agentState.messages].reverse().find(m=>m.role==='user');if(asked&&data.userMessageId)asked.id=data.userMessageId;
     if(agentState.sessionsOpen&&!agentState.viewing)agentRenderSessions();
@@ -6927,40 +6927,12 @@ const AGENT_MAX_REPEATS=2;     /* same action proposed this many extra times */
 const AGENT_CONTEXT_LIMIT=24;  /* how many turns we replay back to the model */
 
 function agentContext(){
-  return {role:S.agentCapabilities?.role||'member',mode:S.agentCapabilities?.mode||'readonly',rules:S.user?.admin?null:creationRules(),self:S.user?.id||''};
+  return {role:S.agentCapabilities?.role||'member',mode:S.agentCapabilities?.mode||'readonly'};
 }
-const AGENT_PLAN_RULE='这次是一条任务/项目管理请求。先判断是新建、修改还是删除：说「删掉/清掉/移除」的是删除已有任务，绝不能起草成一张名叫「删掉…」的新任务。把需求起草成可编辑卡片，operation 为 create/update/delete，修改或删除须先用 workspace_query 查出全部匹配的真实 id，只传要改的字段。'
-  +'但不要执行任何操作，不要输出 <action> 动作块，也不要声称已经创建——用户会在卡片上逐个修改，再自己确认。'
-  +'先用一句话（不超过 30 字，不列步骤，不解释你的推理）说明你怎么拆的，然后另起一行输出一个 <plan> 块，块里是单行 JSON 对象：'
-  +'<plan>{"projects":[{"ref":"P1","name":"项目名","desc":"一句话说明","start":"YYYY-MM-DD","end":"YYYY-MM-DD 或空","owner":"负责人账户","members":["协作者账户"]}],'
-  +'"tasks":[{"name":"任务名","desc":"可选","projectId":"已有项目ID","projectRef":"P1","assignee":"负责人账户","date":"YYYY-MM-DD","time":"HH:MM","duration":分钟数,"priority":"P0/P1/P2"}]}</plan>。'
-  +'规则：只有这件事明显是一个要多人、多步推进的新目标，而且已有项目里没有合适的，才起草新项目，否则 projects 留空；'
-  +'任务放进已有项目时写 projectId，放进新项目时写 projectRef，都不写就是临时任务。'
-  +'name 只写事情本身，不带项目名前缀；projectId 与账户必须是数据里真实存在的 id（账户写 id，不是中文名）；'
-  +'date 不早于今天、不晚于可排期上限；用户没说的按默认补齐：负责人为点名的人，否则当前账户；日期今天；时间 09:00；时长 60；优先级 P1。'
-  +'只有新建时，缺少项目名、任务名、负责人等信息才用空字符串起草，并用 missing 说明要补充什么；修改或删除查不到匹配项时，直接说明结果。'
-  +'如果用户点名了不存在或不能确定的负责人，不要擅自改派；assignee 留空并在 missing 中注明。宁可少拆几张，也不要编造不存在的项目或账户。';
-function agentSystemPrompt(context,planning){
-  /* The prompts stay in Chinese (the server's receipts and checks speak it);
-     an English interface only asks the model to answer in English. */
-  const agentReplyLanguage=()=>LANG==='en'?'\n\nThe user is using the English interface. Reply in English, and write card names, descriptions and summaries in English; keep the names of existing projects, tasks and accounts exactly as they are.':'';
-  /* The rule lives in the system prompt rather than wrapped around the user's
-     words, so the stored transcript stays exactly what was typed. */
-  if(planning){
-    const r=context.rules,labels={direct:'直接创建',approval:'需审批',none:'不允许'};
-    const own=r?[
-      `当前账户 ${context.self} 的创建规则：新项目${labels[r.project]}，给自己的临时任务${labels[r.tempTask]}，`,
-      `在参与的项目里建任务${labels[r.projectTask]}（自己做 Owner 的项目总能直接建）；`,
-      r.tempAssign==='self'?'临时任务只能给自己，不要起草指派给别人的临时任务；':'临时任务可以给自己，也可以指派给任何成员；',
-      '新项目由当前账户做 Owner。规则为「不允许」的那类卡片不要起草。',
-    ].join(''):'';
-    return `你是「哗啦待办」的安排助手。当前账户角色：${context.role}。${own}${AGENT_PLAN_RULE}${agentReplyLanguage()}`;
-  }
-  const rule=context.mode==='operator'
-    ?'任务和项目的创建/修改/删除必须调用 work_cards 起草卡片，等待用户检查后手动确认。其他管理操作才输出一个 <action>{"action":"…","data":{…}}</action> 动作块，一次只输出一个动作，然后停下来等待系统回执。系统会把结果以【系统回执】或【系统回执·失败】的形式发给你。收到成功回执后，先看回执里的「数据核对」，确认这一步确实产生了预期的变化，再输出下一个动作；核对结果与预期不符就先修正它。如果用户的目标还没完成就继续输出下一个动作，完成了就用一句话总结并明确结束。收到失败回执时先读懂原因：如果是缺了前置步骤（例如负责人还没加入项目、项目还没审批），就输出补救动作把它补上再继续；如果确实做不到，用一句话说明原因并结束。绝对不要在收到回执之前声称操作已经完成，也不要重复提交同一个已经失败的动作。'
-    :'你是只读助手，可用 work_cards 起草任务/项目管理卡片交给用户确认，不能代为执行修改或审批。';
-  return `你是「哗啦待办」工作助手。当前账户角色：${context.role}，权限模式：${context.mode}。遵守服务端权限边界：${rule}`+agentReplyLanguage();
-}
+/* The assistant's working instructions (how to plan, how to run the
+   confirm-and-receipt loop, the account's creation rules) are written by the
+   server for every request. The page sends the conversation, whether this is
+   a planning turn, and the interface language. */
 function agentRecentMessages(){
   /* Last line of defence: the proxy refuses an empty message, and a blank turn
      carries nothing the model needs anyway. */
@@ -6977,7 +6949,7 @@ function agentRecentMessages(){
 }
 async function agentNext(context){
   if(!await agentWaitForResume())return [];
-  const answer=await agentRequest([{role:'system',content:agentSystemPrompt(context)},...agentRecentMessages()]);
+  const answer=await agentRequest(agentRecentMessages());
   if(!await agentWaitForResume())return [];
   const draft=agentSplitPlan(answer);
   const {clean,actions}=agentSplitActions(draft.clean);
@@ -7298,7 +7270,7 @@ async function agentPlanSubmit(body,preserveInput=false){
   const wait=agentAppend('assistant',tr('正在起草卡片…'),'agent-drafting');
   agentState.messages.pop();
   try{
-    const answer=await agentRequest([{role:'system',content:agentSystemPrompt(agentContext(),true)},...agentRecentMessages()],true);
+    const answer=await agentRequest(agentRecentMessages(),true);
     if(!await agentWaitForResume()){wait?.remove();return}
     agentState.messages.push({role:'assistant',content:answer,tools:agentState.lastTools||[],...(agentState.lastMessageId?{id:agentState.lastMessageId}:{})});agentState.lastTools=[];agentState.lastMessageId=null;
     wait?.remove();
