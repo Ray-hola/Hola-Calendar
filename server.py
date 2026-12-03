@@ -1086,54 +1086,44 @@ class Store:
             self.authorize_agent_tool(user, 'workspace.read')
             if table == 'people':
                 return [{k: u.get(k) for k in ('id', 'displayName', 'nickname', 'role', 'active')} for u in self.users()]
-            projects = self.all('projects')
             if table == 'completions':
                 return [{**event, 'id': event['kind'] + ':' + str(event.get('taskId') or event.get('projectId'))}
                         for event in self.work_completions(user)]
             if table == 'projects':
-                return [p for p in projects if self.can_view_project(user, p)]
+                return self.visible_projects(user)
             if table in ('tasks', 'task_history', 'logs'):
                 all_tasks = self.all('tasks')
                 superseded = self._superseded_map(all_tasks)
                 stack_meta = self._stack_metadata(all_tasks)
                 tasks = [{**t, **stack_meta.get(t['id'], {}), 'superseded': int(t['id'] in superseded or bool(t.get('supersededBy')) or bool(t.get('superseded')))}
-                         for t in all_tasks if self.can_view_task(user, t)]
+                         for t in self.visible_tasks(user)]
                 if table == 'tasks':
                     return [t for t in tasks if not t['superseded']]
                 if table == 'task_history':
                     return tasks
-                ids = {t['id'] for t in tasks}
                 return [{**l, 'date': l.get('date') or str(l.get('createdAt') or l.get('at') or '')[:10]}
-                        for l in self.all('logs') if l.get('taskId') in ids]
+                        for l in self.visible_logs(tasks)]
             if table == 'reports':
-                owned = {p['id'] for p in projects if p.get('owner') == user['id']}
-                return [self.apply_brief_edits(r) if r.get('kind') == 'brief' else r for r in self.all('reports')
-                        if user['admin'] or r.get('author') == user['id'] or r.get('projectId') in owned]
+                return [self.apply_brief_edits(r) if r.get('kind') == 'brief' else r for r in self.visible_reports(user)]
             if table == 'diaries':
-                return [r for r in self.all('diaries') if user['admin'] or r.get('author') == user['id']]
+                return self.visible_diaries(user)
             if table == 'notifications':
                 return [r for r in self.all('notifications') if r.get('to') == user['id'] and '12:00 初稿' not in str(r.get('title', ''))]
             if table == 'repeats':
-                owned = {p['id'] for p in projects if p.get('owner') == user['id']}
-                return [r for r in self.all('repeats') if user['admin'] or user['id'] in (r.get('assignees') or []) or r.get('projectId') in owned]
+                return self.visible_repeats(user)
             if table == 'achievements':
                 return self.achievements(user)
             if table == 'files':
-                readable = {p['id'] for p in projects if self.can_read_project_files(user, p)}
-                return [f for f in self.all('files') if f.get('projectId') in readable]
+                return self.visible_files(user)
             if table == 'file_projects':
-                ids = {f.get('projectId') for f in self.all('files')}
                 return [{k: p.get(k) for k in ('id', 'name', 'owner', 'status', 'end', 'completedAt', 'folderId')}
-                        for p in projects if p['id'] in ids and self.can_read_project_files(user, p)]
+                        for p in self.document_projects(user)]
             if table == 'folders':
-                file_pids = {f.get('projectId') for f in self.all('files')}
-                visible = {p.get('folderId') for p in projects if self.can_view_project(user, p)
-                           or p['id'] in file_pids and self.can_read_project_files(user, p)}
-                return [f for f in self.all('folders') if user['admin'] or f['id'] in visible]
+                return self.visible_folders(user)
             if table == 'profiles':
                 # An Owner plans with the people who have joined their projects;
                 # an invitation that was declined or never settled does not count.
-                owned = [p for p in projects if p.get('owner') == user['id'] and self.can_view_project(user, p)]
+                owned = [p for p in self.visible_projects(user) if p.get('owner') == user['id']]
                 tasks = {t['id']: t for t in self.all('tasks')}
                 rows = []
                 for u in self.users():
@@ -1153,12 +1143,11 @@ class Store:
                     rows.append(row)
                 return rows
             if table == 'requests':
-                return [r for r in self.all('requests') if r.get('to') == user['id']]
+                return self.visible_invitations(user)
             if table == 'task_requests':
-                owned = {p['id'] for p in projects if p.get('owner') == user['id'] and self.can_view_project(user, p)}
-                return [r for r in self.all('task_requests') if user['admin'] or r.get('requester') == user['id'] or r.get('projectId') in owned]
+                return self.visible_task_requests(user)
             if table == 'edit_requests':
-                return [r for r in self.all('edit_requests') if user['admin'] or r.get('requester') == user['id'] or r.get('approver') == user['id']]
+                return self.visible_edit_requests(user)
             raise WorkspaceError('工作区没有这个表')
 
     @staticmethod
@@ -2274,6 +2263,77 @@ class Store:
         return bool(user['admin'] or p['owner']==user['id']
                     or p['members'].get(user['id'])=='accepted')
 
+    # Who reads what. The workbench (_snapshot) and the assistant's SQL tables
+    # (workspace_rows) both ask these, so a rule is changed in one place and
+    # the two can never disagree about whether a record is visible. What each
+    # side then sends for a visible record (a card, the whole row) is its own.
+
+    def owned_project_ids(self, user):
+        """The running projects this account answers for as Owner."""
+        return {p['id'] for p in self.all('projects') if p.get('owner')==user['id'] and self.can_view_project(user,p)}
+
+    def visible_projects(self, user):
+        return [p for p in self.all('projects') if self.can_view_project(user,p)]
+
+    def document_projects(self, user):
+        """Every project whose files and meetings this account may read and
+        that holds at least one: the ones in view, and the finished ones that
+        stay behind as an archive."""
+        holding={f.get('projectId') for f in self.all('files')} | {m.get('projectId') for m in self.all('meetings')}
+        return [p for p in self.all('projects') if p['id'] in holding and self.can_read_project_files(user,p)]
+
+    def archive_projects(self, user):
+        """The finished part of document_projects: no longer in view, still readable."""
+        return [p for p in self.document_projects(user) if not self.can_view_project(user,p)]
+
+    def visible_files(self, user):
+        readable={p['id'] for p in self.all('projects') if self.can_read_project_files(user,p)}
+        return [f for f in self.all('files') if f.get('projectId') in readable]
+
+    def visible_meetings(self, user):
+        readable={p['id'] for p in self.all('projects') if self.can_read_project_files(user,p)}
+        return [m for m in self.all('meetings') if m.get('projectId') in readable]
+
+    def visible_folders(self, user):
+        """Admins arrange every folder; anyone else sees the ones that hold
+        something they can open."""
+        used={p.get('folderId') for p in self.visible_projects(user)+self.archive_projects(user)}
+        return [f for f in self.all('folders') if user['admin'] or f['id'] in used]
+
+    def visible_tasks(self, user):
+        return [t for t in self.all('tasks') if self.can_view_task(user,t)]
+
+    def visible_logs(self, tasks):
+        ids={t['id'] for t in tasks}
+        return [l for l in self.all('logs') if l.get('taskId') in ids]
+
+    def visible_reports(self, user):
+        """One's own, and those filed under a project one owns, running or not."""
+        owner_of={p['id']:p.get('owner') for p in self.all('projects')}
+        return [r for r in self.all('reports') if user['admin'] or r.get('author')==user['id']
+                or (r.get('projectId') and owner_of.get(r['projectId'])==user['id'])]
+
+    def visible_diaries(self, user):
+        return [d for d in self.all('diaries') if user['admin'] or d.get('author')==user['id']]
+
+    def visible_repeats(self, user):
+        """The rules one carries out, and those of a running project one owns."""
+        owned=self.owned_project_ids(user)
+        return [r for r in self.all('repeats') if user['admin'] or user['id'] in (r.get('assignees') or [])
+                or r.get('projectId') in owned]
+
+    def visible_invitations(self, user):
+        return [r for r in self.all('requests') if r.get('to')==user['id']]
+
+    def visible_task_requests(self, user):
+        owned=self.owned_project_ids(user)
+        return [r for r in self.all('task_requests') if user['admin'] or r.get('requester')==user['id']
+                or r.get('projectId') in owned]
+
+    def visible_edit_requests(self, user):
+        return [r for r in self.all('edit_requests') if user['admin'] or r.get('requester')==user['id']
+                or r.get('approver')==user['id']]
+
     def project_owner(self, user, p):
         if not user['admin'] and p['owner']!=user['id']:
             raise Problem(403, '只有项目 Owner 或 superadmin 可以操作')
@@ -3099,42 +3159,24 @@ class Store:
                 self._reads.cache=None
 
     def _snapshot(self, user, at):
-        all_projects=self.all('projects')
-        projects=[p for p in all_projects if self.can_view_project(user,p)]
-        all_files=self.all('files')
-        all_meetings=self.all('meetings')
-        file_project_ids={f.get('projectId') for f in all_files} | {m.get('projectId') for m in all_meetings}
+        projects=self.visible_projects(user)
         file_archives=[{k:p.get(k) for k in ('id','name','owner','status','end','completedAt','folderId')}
-                       for p in all_projects if p['id'] in file_project_ids
-                       and not self.can_view_project(user,p) and self.can_read_project_files(user,p)]
-        file_pids={p['id'] for p in projects+file_archives}
-        folder_ids={p.get('folderId') for p in projects+file_archives}
-        folders=[f for f in self.all('folders') if user['admin'] or f['id'] in folder_ids]
+                       for p in self.archive_projects(user)]
         all_tasks=self.all('tasks')
         # One projection supplies both hidden cards and their period counts.
         # A request crossing a trigger time must not mix two group scopes.
         stack_groups=self._repeat_stack_groups(all_tasks,at)
         superseded=self._superseded_map(all_tasks,stack_groups)
         stack_meta=self._stack_metadata(all_tasks,stack_groups)
-        tasks=[]
-        for task in all_tasks:
-            if not self.can_view_task(user,task):
-                continue
-            # Superseded occurrences stay in the payload so history, logs and
-            # approval lookups keep working; the client hides them from the
-            # active views and shows them in the deferral history instead.
-            tasks.append({**task,**stack_meta.get(task['id'],{}),**({'superseded':True,'supersededBy':superseded[task['id']]} if task['id'] in superseded else {})})
-        ids={t['id'] for t in tasks}; pids={p['id'] for p in projects}
-        owner_of={p['id']:p.get('owner') for p in all_projects}
-        reports=[r for r in self.all('reports') if r['author']==user['id'] or user['admin'] or (r.get('projectId') and owner_of.get(r['projectId'])==user['id'])]
+        # Superseded occurrences stay in the payload so history, logs and
+        # approval lookups keep working; the client hides them from the
+        # active views and shows them in the deferral history instead.
+        tasks=[{**task,**stack_meta.get(task['id'],{}),**({'superseded':True,'supersededBy':superseded[task['id']]} if task['id'] in superseded else {})}
+               for task in self.visible_tasks(user)]
+        pids={p['id'] for p in projects}
+        owner_of={p['id']:p.get('owner') for p in self.all('projects')}
         # Briefs travel as index cards; the archive room fetches a full one when it is opened.
-        reports=[self.brief_card(r) if r.get('kind')=='brief' else r for r in reports]
-        # Personal diaries are private to their author; superadmin can browse
-        # every member notebook from the diary dashboard.
-        diaries=[d for d in self.all('diaries') if user['admin'] or d.get('author')==user['id']]
-        edit_requests=[r for r in self.all('edit_requests') if user['admin'] or r.get('requester')==user['id'] or r.get('approver')==user['id']]
-        owned={p['id'] for p in projects if p['owner']==user['id']}
-        task_requests=[r for r in self.all('task_requests') if user['admin'] or r.get('requester')==user['id'] or r.get('projectId') in owned]
+        reports=[self.brief_card(r) if r.get('kind')=='brief' else r for r in self.visible_reports(user)]
         automation=next((x.get('value',{}) for x in self.all('settings') if x.get('id')=='automation'),{})
         return {'user':user,
                 'users':self.users(),
@@ -3145,24 +3187,23 @@ class Store:
                 'appearance':self.appearance(),
                 'prefs':self.prefs(user['id']),
                 'projects':projects,
-                'folders':folders,
+                'folders':self.visible_folders(user),
                 'fileArchives':file_archives,
-                'files':[f for f in all_files if f.get('projectId') in file_pids],
-                'meetings':[self.meeting_summary(m) for m in all_meetings if m.get('projectId') in file_pids],
+                'files':self.visible_files(user),
+                'meetings':[self.meeting_summary(m) for m in self.visible_meetings(user)],
                 'meetingPrompt':self.meeting_prompt() if user['admin'] else None,
                 'tasks':tasks,
-                'logs':[l for l in self.all('logs') if l['taskId'] in ids],
+                'logs':self.visible_logs(tasks),
                 'workCompletions':self.work_completions(user),
                 'achievements':self.achievements(user),
-                'repeats':[r for r in self.all('repeats') if user['admin'] or user['id'] in r['assignees']
-                           or r.get('projectId') in {p['id'] for p in projects if p['owner']==user['id']}],
+                'repeats':self.visible_repeats(user),
                 'reports':reports,
-                'diaries':diaries,
+                'diaries':self.visible_diaries(user),
                 'diaryStats':self.diary_statistics(user),
                 'notifications':self.notices_for(user['id']),
-                'requests':[r for r in self.all('requests') if r['to']==user['id']],
-                'editRequests':edit_requests,
-                'taskRequests':task_requests,
+                'requests':self.visible_invitations(user),
+                'editRequests':self.visible_edit_requests(user),
+                'taskRequests':self.visible_task_requests(user),
                 'creationRules':self.creation_rules(user),
                 'creationPolicy':self.creation_policy() if user.get('role')=='superadmin' else None,
                 'accountOrder':next((x.get('value') or [] for x in self.all('settings')
