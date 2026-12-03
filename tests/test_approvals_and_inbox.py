@@ -108,6 +108,54 @@ class ApprovalAndInboxTests(unittest.TestCase):
         self.act(self.boss, 'task.request_review', {'id': asked['id'], 'accept': True})
         self.assertEqual(self.notices('superadmin', '任务创建申请', unread=True), [])
 
+    def test_a_change_to_the_owners_own_task_goes_to_every_admin_and_one_settles_it(self):
+        task = self.act(self.owner, 'task.create', {'name': 'Owner 自己的任务', 'projectId': self.project['id'],
+                                                    'assignee': 'owner', 'date': self.day(0)})
+        asked = self.act(self.owner, 'task.edit_request', {'id': task['id'], 'changes': {'date': self.day(1)}, 'reason': '排不开'})
+        for account in ('superadmin', 'boss2'):
+            self.assertEqual(len(self.notices(account, '任务修改待审批', unread=True)), 1)
+            self.assertTrue(self.store.awaits_decision(self.notices(account, '任务修改待审批')[0]), account + ' 的通知应是待办')
+        with self.assertRaises(Problem):
+            self.act(self.mate, 'task.edit_review', {'id': asked['id'], 'accept': True})
+        with self.assertRaises(Problem):
+            self.act(self.owner, 'task.edit_review', {'id': asked['id'], 'accept': True})
+        self.act(self.boss, 'task.edit_review', {'id': asked['id'], 'accept': True})
+        self.assertEqual(self.store.get('tasks', task['id'])['date'], self.day(1))
+        self.assertEqual(self.store.get('edit_requests', asked['id'])['reviewedBy'], 'boss2', '记下实际处理的人')
+        self.assertEqual(self.notices('superadmin', '任务修改待审批', unread=True), [], '一人处理后，其他管理员的待办一并关闭')
+        self.assertFalse(self.store.awaits_decision(self.notices('superadmin', '任务修改待审批')[0]))
+
+    def test_a_request_is_not_stranded_when_the_built_in_account_is_disabled(self):
+        self.store.create_user('chief2', 'test-password-long', role='superadmin')
+        self.act(self.store.user('chief2'), 'account.toggle', {'id': 'superadmin', 'active': False})
+        task = self.act(self.owner, 'task.create', {'name': 'Owner 自己的任务', 'projectId': self.project['id'],
+                                                    'assignee': 'owner', 'date': self.day(0)})
+        asked = self.act(self.owner, 'task.edit_request', {'id': task['id'], 'changes': {'date': self.day(1)}, 'reason': '排不开'})
+        self.assertEqual(len(self.notices('chief2', '任务修改待审批', unread=True)), 1)
+        self.act(self.store.user('chief2'), 'task.edit_review', {'id': asked['id'], 'accept': True})
+        self.assertEqual(self.store.get('tasks', task['id'])['date'], self.day(1))
+
+    def test_a_request_to_an_owner_who_was_disabled_falls_to_the_admins(self):
+        task = self.task()
+        asked = self.act(self.mate, 'task.edit_request', {'id': task['id'], 'changes': {'date': self.day(1)}, 'reason': '排不开'})
+        self.assertEqual(asked['approver'], 'owner')
+        with self.assertRaises(Problem):
+            self.act(self.boss, 'task.edit_review', {'id': asked['id'], 'accept': True})
+        self.act(self.admin, 'account.toggle', {'id': 'owner', 'active': False})
+        self.act(self.boss, 'task.edit_review', {'id': asked['id'], 'accept': False, 'reason': 'Owner 已停用，先不动'})
+        self.assertEqual(self.store.get('edit_requests', asked['id'])['status'], 'rejected')
+        # A new request names the admins from the start.
+        again = self.act(self.mate, 'task.edit_request', {'id': task['id'], 'changes': {'date': self.day(2)}, 'reason': '还是排不开'})
+        self.assertEqual(len(self.notices('boss2', '任务修改待审批', unread=True)), 1)
+        self.act(self.admin, 'task.edit_review', {'id': again['id'], 'accept': True})
+
+    def test_a_notice_addressed_to_the_admins_reaches_each_of_them(self):
+        self.store.notify_approver('superadmin', '项目已逾期', '正文', 'project', self.project['id'])
+        for account in ('superadmin', 'boss2'):
+            self.assertEqual(len([n for n in self.store.all('notifications') if n['to'] == account and n['title'] == '项目已逾期']), 1)
+        self.store.notify_approver('owner', '项目已逾期', '正文', 'project', self.project['id'])
+        self.assertEqual([n['to'] for n in self.store.all('notifications') if n['title'] == '项目已逾期'].count('owner'), 1)
+
     def test_the_built_in_account_hears_alone_when_no_admin_is_active(self):
         self.store.db.execute("UPDATE users SET active=0 WHERE admin=1")
         self.store.notify_admins('项目审批申请', '正文', 'approval', self.project['id'])

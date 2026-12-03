@@ -1497,6 +1497,18 @@ test('the assistant shows its AI settings button to every admin, not only supera
   }
 });
 
+test('an admin settles a request sent to the admins or to a disabled account, nobody else does', () => {
+  const a = app();
+  a.run(`S.users=[{id:'superadmin',admin:1,active:1},{id:'boss2',admin:1,active:1},{id:'owner',active:1},{id:'gone',active:0},{id:'mate',active:1}]`);
+  const settles = (user, approver) => a.run(`S.user=${JSON.stringify(user)};settlesFor(${JSON.stringify(approver)})`);
+  assert.equal(settles({id: 'boss2', admin: 1}, 'superadmin'), true, '发给管理员的申请，任何管理员都能处理');
+  assert.equal(settles({id: 'boss2', admin: 1}, 'gone'), true, '指定审批人已停用时由管理员接手');
+  assert.equal(settles({id: 'boss2', admin: 1}, 'owner'), false, 'Owner 的审批仍归 Owner');
+  assert.equal(settles({id: 'owner'}, 'owner'), true);
+  assert.equal(settles({id: 'mate'}, 'superadmin'), false);
+  assert.equal(settles({id: 'mate'}, 'gone'), false);
+});
+
 function planningApp(){
   const a=app();
   a.run(source.slice(source.indexOf('const TRANSCRIBE_ENDPOINT'),source.indexOf('const CHAT_POLL_MS')));

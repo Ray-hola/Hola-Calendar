@@ -1013,7 +1013,7 @@ function openDrawer(id){
   ownTemp=!t.projectId&&t.creator===S.user.id&&t.assignee===S.user.id,giver=!S.user.admin&&handedOut(t),
   canRequestEdit=perform&&!S.user.admin&&!ownTemp&&!editPending&&!['done','deferred','skipped','pending_approval',
     'awaiting_approval','submitted'].includes(t.status)&&(!p||p.status==='active');
-  const editReviewer=editRequest?.approver===S.user.id;
+  const editReviewer=Boolean(editRequest)&&editRequest.requester!==S.user.id&&settlesFor(editRequest.approver);
   /* A finished task needs no sign-off. Its assignee can still correct the
      record, and the Owner or an admin can send it back with a reason. */
   const settled=t.status==='done'&&!t.carriedCompletion&&!isSuperseded(t)&&(!p||p.status==='active');
@@ -1072,9 +1072,12 @@ function taskEditRequest(t){
    settles changes to it and may send it back, much as a project Owner does. */
 const handedOut=t=>Boolean(t&&!t.projectId&&t.creator===S.user?.id&&t.assignee!==S.user?.id);
 const isAdminAccount=id=>Boolean(userById(id)?.admin);
+/* A request sent to the admins is addressed to the built-in account's name but
+   any admin settles it, as does an admin when the named account is disabled. */
+const settlesFor=approver=>approver===S.user?.id||Boolean(S.user?.admin&&(approver==='superadmin'||!userById(approver)?.active));
 function editApprover(t){
   const p=S.projects.find(x=>x.id===t.projectId);
-  if(p)return t.assignee===p.owner?'superadmin':p.owner;
+  if(p)return t.assignee===p.owner||!userById(p.owner)?.active?'superadmin':p.owner;
   const giver=userById(t.creator);
   return giver?.active&&!giver.admin?t.creator:'superadmin';
 }
@@ -2691,7 +2694,7 @@ function relTime(iso){
 }
 function renderInbox(){
   const notifications=S.notifications||[],requests=(S.requests||[]).filter(r=>r.status==='pending');
-  const approvalInfo=x=>{const chatMention=x.kind==='chat_mention';const p=S.projects.find(p=>p.id===x.reference);const editReq=(S.editRequests||[]).find(r=>r.id===x.reference);const task=S.tasks.find(t=>t.id===x.reference||t.id===editReq?.taskId);const projectPending=Boolean(S.user?.admin&&x.kind==='approval'&&x.title==='项目审批申请'&&p?.status==='pending');const projectCompletionPending=Boolean(S.user?.admin&&x.kind==='project_completion'&&p?.status==='pending_completion');const editPending=Boolean(x.kind==='task_edit_approval'&&editReq&&editReq.status==='pending'&&editReq.approver===S.user?.id&&task);const taskRequestPending=x.kind==='task_request'&&canReviewTaskRequest(taskRequestById(x.reference));return {project:p,task,editReq,projectPending,projectCompletionPending,editPending,taskRequestPending,chatMention,pending:projectPending||projectCompletionPending||editPending||taskRequestPending}};
+  const approvalInfo=x=>{const chatMention=x.kind==='chat_mention';const p=S.projects.find(p=>p.id===x.reference);const editReq=(S.editRequests||[]).find(r=>r.id===x.reference);const task=S.tasks.find(t=>t.id===x.reference||t.id===editReq?.taskId);const projectPending=Boolean(S.user?.admin&&x.kind==='approval'&&x.title==='项目审批申请'&&p?.status==='pending');const projectCompletionPending=Boolean(S.user?.admin&&x.kind==='project_completion'&&p?.status==='pending_completion');const editPending=Boolean(x.kind==='task_edit_approval'&&editReq&&editReq.status==='pending'&&settlesFor(editReq.approver)&&task);const taskRequestPending=x.kind==='task_request'&&canReviewTaskRequest(taskRequestById(x.reference));return {project:p,task,editReq,projectPending,projectCompletionPending,editPending,taskRequestPending,chatMention,pending:projectPending||projectCompletionPending||editPending||taskRequestPending}};
   const unreadRequests=requests.filter(r=>!r.read).length;
   const unreadNotifications=notifications.filter(x=>!x.read).length;
   const unreadCount=unreadRequests+unreadNotifications;$('#inboxCount').textContent=unreadCount;$('.notification-dot').classList.toggle('hidden',unreadCount===0);$('#inboxView .eyebrow').textContent=tr('通知中心 · {0} 条未读',unreadCount);
@@ -2740,7 +2743,7 @@ function openNotification(id){
   const n=S.notifications.find(x=>x.id===id); if(!n)return;
   if(n.kind==='brief'){if(!n.read)api('/api/action',{action:'inbox.read',data:{id}}).then(refresh).catch(()=>{});openBrief(String(n.reference||'').replace(/^brief:/,''));return}
   if((n.kind==='task_request'||n.kind==='task_request_result')&&taskRequestById(n.reference)){if(!n.read)api('/api/action',{action:'inbox.read',data:{id}}).then(refresh).catch(()=>{});openTaskRequest(n.reference);return}
-  const editReq=(S.editRequests||[]).find(r=>r.id===n.reference),p=n.reference&&S.projects.find(x=>x.id===n.reference),t=n.reference&&S.tasks.find(x=>x.id===n.reference)||S.tasks.find(x=>x.id===editReq?.taskId),projectPending=Boolean(S.user?.admin&&n.kind==='approval'&&p?.status==='pending'),projectCompletionPending=Boolean(S.user?.admin&&n.kind==='project_completion'&&p?.status==='pending_completion'),editPending=Boolean(n.kind==='task_edit_approval'&&editReq&&editReq.status==='pending'&&editReq.approver===S.user?.id&&t);
+  const editReq=(S.editRequests||[]).find(r=>r.id===n.reference),p=n.reference&&S.projects.find(x=>x.id===n.reference),t=n.reference&&S.tasks.find(x=>x.id===n.reference)||S.tasks.find(x=>x.id===editReq?.taskId),projectPending=Boolean(S.user?.admin&&n.kind==='approval'&&p?.status==='pending'),projectCompletionPending=Boolean(S.user?.admin&&n.kind==='project_completion'&&p?.status==='pending_completion'),editPending=Boolean(n.kind==='task_edit_approval'&&editReq&&editReq.status==='pending'&&settlesFor(editReq.approver)&&t);
   const action=projectPending?`<div class="modal-footer"><button class="secondary-btn" id="detailRejectProject">${tr('驳回申请')}</button><button class="primary-btn" id="detailApproveProject">${tr('同意创建')}</button></div>`:projectCompletionPending?`<div class="modal-footer"><button class="secondary-btn" id="detailRejectProjectCompletion">${tr('驳回申请')}</button><button class="primary-btn" id="detailApproveProjectCompletion">${tr('同意完成')}</button></div>`:editPending?`<div class="modal-footer"><button class="secondary-btn" id="detailRejectEdit">${tr('驳回申请')}</button><button class="primary-btn" id="detailApproveEdit">${tr('同意修改')}</button></div>`:tr('<div class="modal-footer"><button class="secondary-btn" id="cancelAction">关闭</button></div>');
   openModal(`<div class="eyebrow">${tr('收件箱详情 · {0}',escapeHTML(n.kind||tr('通知')))}</div><h2>${escapeHTML(trServer(n.title))}</h2>${noticeDetail(trServer(n.body))}${t?`<div class="detail-grid"><div><span>${tr('任务')}</span><strong>${escapeHTML(t.name)}</strong></div><div><span>${tr('负责人')}</span><strong>${escapeHTML(nameOf(t.assignee))}</strong></div><div><span>${tr('状态')}</span><strong>${status(t)[1]}</strong></div><div><span>${tr('项目')}</span><strong>${escapeHTML(projectName(t))}</strong></div></div>${t.completionSummary?`<div class="completion-summary"><span>${tr('提交的完成总结')}</span><p>${escapeHTML(t.completionSummary)}</p></div>`:''}${editReq?renderEditRequestSummary(t):''}`:p?`<div class="detail-grid"><div><span>${tr('关联项目')}</span><strong>${escapeHTML(p.name)}</strong></div><div><span>${tr('项目 Owner')}</span><strong>${escapeHTML(nameOf(p.owner))}</strong></div><div><span>${tr('项目状态')}</span><strong>${projectStatus(p)}</strong></div></div>${p.completionReport?`<div class="completion-summary"><span>${tr('结项报告')}</span><p>${escapeHTML(p.completionReport)}</p></div>`:''}`:''}<div class="detail-grid"><div><span>${tr('通知时间')}</span><strong title="${escapeHTML(n.createdAt)}">${escapeHTML(relTime(n.createdAt))}</strong></div></div>${action}`);
   $('#cancelAction')?.addEventListener('click',closeModal);

@@ -100,6 +100,10 @@ CHAT_CHANNELS = (('general', '沟通'), ('lounge', '闲聊'))
 CHAT_DEFAULT = 'general'
 CHAT_LEGACY = 'all'          # the pre-channel hall; folded into 沟通
 CHAT_EVERYONE = '*'          # a broadcast, not an account id
+# A request escalated to the admins is addressed to the built-in account's
+# name, as it always was, but it stands for the group: every active admin is
+# told and any one of them settles it.
+ADMIN_APPROVER = 'superadmin'
 # chat_normalize as SQL: no channel (or the legacy hall) means 沟通. An index on
 # this expression lets each room be read without scanning every message.
 _CHAT_RAW = "COALESCE(NULLIF(json_extract(data,'$.channel'),''),'" + CHAT_DEFAULT + "')"
@@ -2208,6 +2212,22 @@ class Store:
         admins=[u['id'] for u in self.users() if u['active'] and u['admin']] or ['superadmin']
         for account in admins:self.notify(account,title,body,kind,reference)
 
+    def notify_approver(self, approver, title, body, kind, reference=None):
+        """Tell whoever settles a request: one account, or every admin."""
+        if approver==ADMIN_APPROVER:self.notify_admins(title,body,kind,reference)
+        else:self.notify(approver,title,body,kind,reference)
+
+    def settles(self, user, approver):
+        """Whether `user` may settle a request addressed to `approver`.
+
+        The named account does. An admin also does when the request went to
+        the admins, or when the account it named has since been disabled, so
+        nothing waits on someone who can no longer sign in.
+        """
+        if approver==user['id']:return True
+        if not user['admin']:return False
+        return approver==ADMIN_APPROVER or not any(u['id']==approver and u['active'] for u in self.users())
+
     def notices_for(self, account):
         rows = [json.loads(r['data']) for r in self.db.execute(
             "SELECT data FROM notifications WHERE json_extract(data,'$.to')=? ORDER BY rowid", (account,))]
@@ -2226,7 +2246,9 @@ class Store:
         record=json.loads(row['data']) if row else {}
         if kind=='approval':return notice.get('title')=='项目审批申请' and record.get('status')=='pending'
         if kind=='project_completion':return notice.get('title')=='项目完成待审批' and record.get('status')=='pending_completion'
-        if kind=='task_edit_approval':return record.get('status')=='pending' and record.get('approver')==notice.get('to')
+        if kind=='task_edit_approval':
+            reader=next((u for u in self.users() if u['id']==notice.get('to') and u['active']),None)
+            return record.get('status')=='pending' and bool(reader) and self.settles(reader,record.get('approver'))
         return record.get('status')=='pending'
 
     def recent_audit(self, limit):
@@ -2515,17 +2537,17 @@ class Store:
             key = f'overdue:{p["id"]}:{today.isoformat()}'
             if late <= 0 or self.db.execute('SELECT 1 FROM jobs WHERE id=?', (key,)).fetchone():
                 continue
-            to = p.get('owner') if p.get('owner') in active else 'superadmin'
+            to = p.get('owner') if p.get('owner') in active else ADMIN_APPROVER
             # Yesterday's reminder is replaced by today's rather than piling up.
             for n in self.all('notifications'):
-                if n['to'] == to and n.get('reference') == p['id'] and n.get('title') == '项目已逾期' and not n.get('read'):
+                if n.get('reference') == p['id'] and n.get('title') == '项目已逾期' and not n.get('read'):
                     n['read'] = True; self.put('notifications', n)
             left = self.open_project_tasks(p['id'])
             names = '、'.join(f'「{t["name"]}」' for t in left[:5]) + (' 等' if len(left) > 5 else '')
             body = (f'「{p["name"]}」截止于 {p["end"]}，已逾期 {late} 天。'
                     + (f'还有 {len(left)} 项任务没完成：{names}。' if left else '任务都已完成。')
                     + '请延长截止日期或完成项目。')
-            self.notify(to, '项目已逾期', body, 'project', p['id'])
+            self.notify_approver(to, '项目已逾期', body, 'project', p['id'])
             self.db.execute('INSERT INTO jobs VALUES (?,?)', (key, at.isoformat()))
 
     def open_project_tasks(self, project_id):
@@ -2576,9 +2598,11 @@ class Store:
             raise Problem(409, '本次任务已记录，不能重复提交')
 
     def task_edit_approver(self, task):
-        """Return the account that must approve a requested task change."""
-        # Editing an Owner's own task still requires superadmin review.
-        if task.get('assignee') == 'superadmin':
+        """Return who must approve a requested task change: an account, or
+        ADMIN_APPROVER for the admins."""
+        people = {u['id']: u for u in self.users()}
+        # An admin adjusts work directly, their own included.
+        if people.get(task.get('assignee'), {}).get('admin'):
             return None
         pid = task.get('projectId')
         if not pid:
@@ -2586,11 +2610,15 @@ class Store:
             if creator and creator == task.get('assignee'):
                 return None
             # A member who handed the task out settles changes to it, as an Owner
-            # would; once they are disabled or gone, superadmin does.
-            giver = next((u for u in self.users() if u['id'] == creator and u['active']), None)
-            return creator if giver and not giver['admin'] else 'superadmin'
-        project = self.get('projects', pid)
-        return 'superadmin' if task.get('assignee') == project.get('owner') else project.get('owner')
+            # would; once they are disabled or gone, the admins do.
+            giver = people.get(creator)
+            return creator if giver and giver['active'] and not giver['admin'] else ADMIN_APPROVER
+        owner = self.get('projects', pid).get('owner')
+        # An Owner's own task still needs someone else's review, and so does
+        # any task whose Owner can no longer sign in.
+        if task.get('assignee') == owner or not people.get(owner, {}).get('active'):
+            return ADMIN_APPROVER
+        return owner
 
     def _task_edit_changes(self, task, data):
         """Normalize and validate the editable task fields without mutating task."""
@@ -2933,7 +2961,7 @@ class Store:
         """File a task for approval: the project's Owner, or an admin for a one-off."""
         pid=data.get('projectId') or None
         draft=self.build_task(user,data,collaborator=bool(pid))
-        approver=self.get('projects',pid)['owner'] if pid else 'superadmin'
+        approver=self.get('projects',pid)['owner'] if pid else ADMIN_APPROVER
         fields=('name','desc','priority','projectId','duration','date','time','deadline','assignee','type')
         req=self.put('task_requests',{'requester':user['id'],'approver':approver,'projectId':pid,'draft':{k:draft[k] for k in fields},'status':'pending','createdAt':timestamp()})
         body=f'{self.display_name(user["id"])} 申请新建「{draft["name"]}」，安排日期 {draft["date"]}。'
@@ -3027,8 +3055,10 @@ class Store:
         at = (at or now()).astimezone(TZ)
         changed = 0
         projects = {p['id']: p for p in self.all('projects')}
+        # Admin accounts do not carry out tasks, so nothing starts on its own for them.
+        admins = {u['id'] for u in self.users() if u['admin']}
         for task in self.all('tasks'):
-            if task.get('assignee') == 'superadmin' or task.get('status') != 'todo' or not task.get('date'):
+            if task.get('assignee') in admins or task.get('status') != 'todo' or not task.get('date'):
                 continue
             try:
                 day = date.fromisoformat(task['date'])
@@ -4430,7 +4460,7 @@ class Store:
             req=self.put('edit_requests', {'taskId':t['id'],'requester':user['id'],'approver':approver,
                                            'changes':changes,'reason':reason,'status':'pending','read':False,
                                            'createdAt':timestamp()})
-            self.notify(approver, '任务修改待审批', f'{self.display_name(user["id"])} 申请修改「{t["name"]}」。\n修改理由：{reason}', 'task_edit_approval', req['id'])
+            self.notify_approver(approver, '任务修改待审批', f'{self.display_name(user["id"])} 申请修改「{t["name"]}」。\n修改理由：{reason}', 'task_edit_approval', req['id'])
             self.put('logs', {'taskId':t['id'],'actor':user['id'],'kind':'edit_request','requestId':req['id'],
                               'changes':changes,'reason':reason,'createdAt':timestamp(),'date':now().date().isoformat()})
             return req
@@ -4438,15 +4468,16 @@ class Store:
             req=self.get('edit_requests', d.get('id'))
             if req.get('status')!='pending':
                 raise Problem(409, '该修改申请已经处理')
-            if req.get('approver')!=user['id']:
+            if req.get('requester')==user['id'] or not self.settles(user, req.get('approver')):
                 raise Problem(403, '只有指定审批人可以处理该修改申请')
             t=self.get('tasks', req['taskId'])
             if t.get('status') in ('pending', 'pending_approval', 'rejected', 'done', 'deferred', 'skipped'):
                 raise Problem(409, '当前任务状态不允许修改')
             # Validate again at approval time so stale requests cannot bypass project/member rules.
             changes=self._task_edit_changes(t, req.get('changes') or {})
+            # One decision settles it for everyone who was asked.
             for n in self.all('notifications'):
-                if n.get('to')==user['id'] and n.get('kind')=='task_edit_approval' and n.get('reference')==req['id'] and not n.get('read'):
+                if n.get('title')=='任务修改待审批' and n.get('kind')=='task_edit_approval' and n.get('reference')==req['id'] and not n.get('read'):
                     n['read']=True;self.put('notifications', n)
             if d.get('accept'):
                 old=dict(t)
@@ -5432,7 +5463,7 @@ class Store:
             if at<due or self.db.execute('SELECT 1 FROM jobs WHERE id=?',(key,)).fetchone():continue
             brief=self.build_brief(brief_day,at)
             if brief and brief_day>=(at.date()-timedelta(days=1)).isoformat():
-                self.notify('superadmin',f'团队日报 · {brief_day}',self.brief_summary(brief),'brief',brief['id']);count+=1
+                self.notify_admins(f'团队日报 · {brief_day}',self.brief_summary(brief),'brief',brief['id']);count+=1
             self.db.execute('INSERT INTO jobs VALUES (?,?)',(key,at.isoformat()))
         if count:self.audit('scheduler','scheduled_reports',{'at':at.isoformat(),'sent':count})
         return count
