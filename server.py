@@ -521,6 +521,10 @@ class Store:
         access = 'operate' if user.get('admin') else self.creation_rules(user).get('agent', 'read')
         if user.get('admin'):
             tools = AGENT_READ_TOOLS | AGENT_WRITE_TOOLS
+            # Accounts stay with the superadmin group (see superadmin()); an
+            # admin's assistant is not offered a tool every call would refuse.
+            if user.get('role') != 'superadmin':
+                tools -= {'account.manage'}
         elif access == 'operate':
             tools = AGENT_READ_TOOLS | AGENT_MEMBER_WRITE_TOOLS
         elif access == 'read':
@@ -573,7 +577,7 @@ class Store:
         }
 
     def set_asr_config(self, user, data):
-        """Persist the speech-to-text endpoint; only superadmin may change it."""
+        """Persist the speech-to-text endpoint; admins only."""
         self.admin(user)
         base = str(data.get('baseUrl', '')).strip().rstrip('/')
         model = str(data.get('model') or '').strip() or 'Qwen/Qwen3-ASR-0.6B'
@@ -1008,7 +1012,7 @@ class Store:
         }
 
     def set_llm_config(self, user, data):
-        """Persist an OpenAI-compatible endpoint; only superadmin may change it."""
+        """Persist an OpenAI-compatible endpoint; admins only."""
         self.admin(user)
         provider = str(data.get('provider') or 'custom').strip()
         base = str(data.get('baseUrl', '')).strip().rstrip('/')
@@ -4692,14 +4696,14 @@ class Store:
             self.put('settings',{'id':'creation','value':{'groups':clean,'assign':assign},'updatedAt':timestamp()})
             self.audit(user['id'],'creation.update',{'before':before,'after':{'groups':clean,'assign':assign}})
             return self.creation_policy()
-        if action in ('automation.update','report.schedule.update'):
+        if action in ('automation.update','report.schedule.update','collection.update'):
+            # Three names for one setting: when the daily collection runs. They
+            # share the validation, the saved shape and the audit record.
             self.admin(user)
-            cfg=dict(next((x.get('value',{}) for x in self.all('settings') if x.get('id')=='automation'),{}))
+            current=next((x for x in self.all('settings') if x.get('id')=='automation'),{'id':'automation','value':{}})
+            old=current.get('value') or {}
+            cfg=dict(old)
             incoming=d.get('collection') if isinstance(d.get('collection'),dict) else d
-            mode=incoming.get('mode',cfg.get('mode','daily'))
-            if mode not in ('daily','weekly','dates','specific'):raise Problem(400,'自动收集周期无效')
-            cfg['mode']=mode;cfg['time']=valid_clock(incoming.get('time',cfg.get('time','00:00')))
-            if 'enabled' in incoming: cfg['enabled']=bool(incoming.get('enabled'))
             vals=incoming.get('weekdays',incoming.get('days',cfg.get('weekdays',[]))) or []
             if not isinstance(vals,list):vals=[vals]
             try:cfg['weekdays']=sorted(set(int(x) for x in vals))
@@ -4708,9 +4712,21 @@ class Store:
             vals=incoming.get('dates',incoming.get('specificDates',cfg.get('dates',[]))) or []
             if not isinstance(vals,list):vals=[vals]
             cfg['dates']=sorted(set(valid_date(x) for x in vals))
+            mode=incoming.get('mode')
+            if mode is None:
+                # A caller that names no mode means the one it sent values for,
+                # so the scheduler never keeps following a list nobody chose.
+                if ('dates' in incoming or 'specificDates' in incoming) and cfg['dates']:mode='dates'
+                elif 'weekdays' in incoming or 'days' in incoming:mode='weekly'
+                else:mode=cfg.get('mode','daily')
+            if mode not in ('daily','weekly','dates','specific'):raise Problem(400,'自动收集周期无效')
+            cfg['mode']=mode;cfg['time']=valid_clock(incoming.get('time',cfg.get('time','00:00')))
+            if 'enabled' in incoming: cfg['enabled']=bool(incoming.get('enabled'))
             if mode in ('weekly',) and not cfg['weekdays']:raise Problem(400,'每周收集至少选择一天')
             if mode in ('dates','specific') and not cfg['dates']:raise Problem(400,'指定日期收集至少需要一个日期')
-            self.put('settings',{'id':'automation','value':cfg,'updatedAt':timestamp()});return cfg
+            current['value']=cfg;current['updatedAt']=timestamp();self.put('settings',current)
+            self.audit(user['id'],action,{'before':old,'after':cfg})
+            return cfg
         if action in ('diary.save','diary.update'):
             day=valid_date(d.get('date') or d.get('day'))
             content=d.get('content','')
@@ -4859,38 +4875,6 @@ class Store:
                 s['status']='accepted';s['assignee']=who
             else:s['status']='rejected';s['reasonRejected']=required(d,'reason')
             self.put('suggestions',s);return s
-        if action=='collection.update':
-            self.admin(user)
-            current=next((x for x in self.all('settings') if x.get('id')=='automation'), {'id':'automation','value':{}})
-            old=current.get('value') or {}
-            value={**old}
-            if 'enabled' in d:value['enabled']=bool(d.get('enabled'))
-            if 'time' in d:value['time']=valid_clock(d.get('time'))
-            if 'weekdays' in d:
-                raw=d.get('weekdays')
-                if not isinstance(raw,list):raise Problem(400,'每周日期必须是数组')
-                try:days=sorted(set(int(x) for x in raw))
-                except (TypeError,ValueError):raise Problem(400,'每周日期无效')
-                if any(x<0 or x>6 for x in days):raise Problem(400,'每周日期应为 0 至 6（周一至周日）')
-                value['weekdays']=days
-            if 'dates' in d:
-                raw=d.get('dates')
-                if not isinstance(raw,list):raise Problem(400,'指定日期必须是数组')
-                try:dates=sorted(set(valid_date(x) for x in raw))
-                except Problem:raise
-                value['dates']=dates
-            # Keep the legacy endpoint aligned with the newer mode-aware
-            # endpoint so switching between weekly and one-off dates is
-            # deterministic for the scheduler.
-            if 'dates' in d and value.get('dates'):
-                value['mode']='dates'
-            elif 'weekdays' in d:
-                value['mode']='weekly'
-            if value.get('enabled', True) and not value.get('weekdays') and not value.get('dates'):
-                raise Problem(400,'请至少选择一个每周日期或指定日期')
-            current['value']=value;current['updatedAt']=timestamp();self.put('settings',current)
-            self.audit(user['id'],'collection.update',{'before':old,'after':value})
-            return value
         if action=='scheduler.run':
             self.admin(user);return self.schedule()
         raise Problem(404,'未知操作')

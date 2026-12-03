@@ -56,6 +56,30 @@ class RepeatFeatureTests(unittest.TestCase):
         self.assertTrue(self.store.collection_enabled('2026-12-31'))
         self.assertFalse(self.store.collection_enabled('2026-12-30'))
 
+    def test_the_collection_schedule_has_one_set_of_rules_whichever_action_saves_it(self):
+        saved = {}
+        for name in ('automation.update', 'report.schedule.update', 'collection.update'):
+            self.store.action(self.admin, 'automation.update', {'mode': 'daily', 'time': '00:00'})
+            saved[name] = self.store.action(self.admin, name, {'weekdays': [3, 1], 'time': '07:30'})
+            self.assertEqual((saved[name]['mode'], saved[name]['weekdays'], saved[name]['time']), ('weekly', [1, 3], '07:30'),
+                             name + '：只给了星期就是按周收集，不会留在每天')
+            for empty in ({'weekdays': []}, {'mode': 'dates', 'dates': []}, {'weekdays': [7]}, {'mode': 'hourly'}):
+                with self.subTest(action=name, data=empty), self.assertRaises(Problem):
+                    self.store.action(self.admin, name, empty)
+        self.assertEqual(saved['automation.update'], saved['collection.update'])
+        self.assertEqual(saved['automation.update'], saved['report.schedule.update'])
+
+    def test_every_change_to_the_collection_schedule_is_audited(self):
+        self.store.action(self.admin, 'automation.update', {'mode': 'daily'})
+        for name in ('automation.update', 'report.schedule.update', 'collection.update'):
+            self.store.action(self.admin, name, {'mode': 'dates', 'dates': ['2026-12-31'], 'time': '23:45'})
+            # Beside the generic row holding what was sent, the change itself is on record.
+            entry = [a for a in self.store.all('audit') if a['action'] == name and 'after' in a['details']][-1]
+            self.assertEqual((entry['actor'], entry['details']['after']['mode'], entry['details']['after']['dates']),
+                             ('superadmin', 'dates', ['2026-12-31']))
+            self.assertEqual(entry['details']['before']['mode'], 'daily')
+            self.store.action(self.admin, 'automation.update', {'mode': 'daily'})
+
     def test_auto_report_switch_preserves_schedule_and_diary_rollups(self):
         day = self.today.isoformat()
         self.store.action(self.admin, 'automation.update', {
@@ -188,6 +212,18 @@ class RepeatFeatureTests(unittest.TestCase):
                 'start': self.today.isoformat(), 'frequency': 'daily'})
         self.assertIn('管理员账号不执行任务', caught.exception.message)
         self.assertEqual(self.store.all('repeats'), [])
+
+    def test_an_admin_is_not_offered_the_account_tool_it_may_not_use(self):
+        self.store.action(self.admin, 'account.role', {'id': 'test001', 'role': 'admin'})
+        operator = self.store.user('test001')
+        caps = self.store.action(operator, 'agent.capabilities', {})
+        self.assertEqual(caps['mode'], 'operator')
+        self.assertNotIn('account.manage', caps['tools'])
+        self.assertNotIn('account.manage', caps['requiresConfirmation'])
+        self.assertIn('task.create', caps['tools'], '其余操作工具不受影响')
+        with self.assertRaises(Problem):
+            self.store.authorize_agent_tool(operator, 'account.manage')
+        self.assertIn('account.manage', self.store.action(self.admin, 'agent.capabilities', {})['tools'])
 
     def test_multiple_superadmins_and_last_admin_protection(self):
         with self.assertRaises(Problem):

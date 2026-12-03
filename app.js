@@ -6299,7 +6299,8 @@ function renderAgentCapability(){
   const e=$('#agentCapability');if(!e)return;
   const c=S.agentCapabilities||{};
   const configBtn=$('#agentConfigBtn');
-  if(configBtn)configBtn.classList.toggle('hidden',c.role!=='superadmin');
+  /* The button opens the AI settings page, which every admin can use. */
+  if(configBtn)configBtn.classList.toggle('hidden',!S.user?.admin);
   const operator=c.mode==='operator';
   e.innerHTML=`<span class="agent-role-chip ${operator?'is-operator':''}">${escapeHTML(operator?(c.role==='member'?tr('可代为操作'):tr('操作员')):tr('查询与规划'))}</span>`;
   /* Step-by-step versus hands-off only means something when the assistant
