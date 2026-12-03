@@ -50,14 +50,41 @@ class ApprovalAndInboxTests(unittest.TestCase):
         for closed in ('done', 'archived'):
             with self.assertRaises(Problem):
                 self.act(self.owner, 'project.update', {'id': self.project['id'], 'status': closed})
-        self.act(self.owner, 'project.update', {'id': self.project['id'], 'status': 'paused'})
-        self.act(self.owner, 'project.update', {'id': self.project['id'], 'status': 'active'})
+        for who in (self.owner, self.admin):
+            with self.assertRaises(Problem):
+                self.act(who, 'project.update', {'id': self.project['id'], 'status': 'paused'})
+        self.assertEqual(self.status(self.project), 'active', '项目没有暂停这个状态')
         self.act(self.admin, 'project.update', {'id': self.project['id'], 'status': 'archived'})
         with self.assertRaises(Problem):
             self.act(self.owner, 'project.update', {'id': self.project['id'], 'status': 'active'})
         self.assertEqual(self.status(self.project), 'archived')
         self.act(self.admin, 'project.update', {'id': self.project['id'], 'status': 'active'})
         self.assertEqual(self.status(self.project), 'active')
+
+    def test_a_finished_project_is_only_the_admins_to_change(self):
+        name = self.store.get('projects', self.project['id'])['name']
+        for closed in ('done', 'archived'):
+            self.act(self.admin, 'project.update', {'id': self.project['id'], 'status': closed})
+            for action, data in (('project.update', {'desc': '结项后改写'}), ('project.update', {'name': '结项后改名'}),
+                                 ('project.space', {'background': '结项后改写'}), ('project.delete', {'confirm': name})):
+                with self.subTest(status=closed, action=action), self.assertRaises(Problem) as refused:
+                    self.act(self.owner, action, {'id': self.project['id'], **data})
+                self.assertEqual(refused.exception.status, 403)
+            kept = self.store.get('projects', self.project['id'])
+            self.assertEqual((kept['name'], kept.get('background', '')), (name, ''))
+            self.act(self.admin, 'project.space', {'id': self.project['id'], 'background': ''})
+            self.act(self.admin, 'project.update', {'id': self.project['id'], 'status': 'active'})
+        # While it runs the Owner edits it as before.
+        self.act(self.owner, 'project.space', {'id': self.project['id'], 'background': '进行中的背景'})
+        self.act(self.admin, 'project.update', {'id': self.project['id'], 'status': 'done'})
+        self.act(self.admin, 'project.delete', {'id': self.project['id'], 'confirm': name})
+
+    def test_a_project_left_paused_is_running_again(self):
+        project = self.store.get('projects', self.project['id']); project['status'] = 'paused'
+        self.store.put('projects', project); self.store.db.commit()
+        self.store.snapshot(self.owner)
+        self.assertEqual(self.status(self.project), 'active')
+        self.act(self.owner, 'project.update', {'id': self.project['id'], 'desc': '恢复后照常可改'})
 
     def test_every_active_admin_hears_an_approval_and_one_settles_it_for_all(self):
         asked = self.act(self.owner, 'project.create', {'name': '待批'})

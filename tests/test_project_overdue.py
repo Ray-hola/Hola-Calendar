@@ -130,7 +130,7 @@ class OverdueProjectTests(unittest.TestCase):
         self.assertEqual(self.store.get('tasks', 'later')['status'], 'skipped')
 
     def test_a_task_of_a_closed_project_that_cannot_carry_leaves_a_record(self):
-        project = self.store.get('projects', self.project['id']); project['status'] = 'paused'
+        project = self.store.get('projects', self.project['id']); project['status'] = 'done'
         self.store.put('projects', project)
         self.task('stuck', self.end)
         self.run_on(self.today)

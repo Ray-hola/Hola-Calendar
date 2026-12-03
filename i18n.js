@@ -2271,7 +2271,7 @@ var HOLA_I18N_EN={
   '归档文件仅供读取，或你已无权访问该项目':'Archived files are read-only, or you no longer have access to the project',
   '只有上传者、项目 Owner 或管理员可以删除文件':'Only the uploader, the project owner or an admin can delete files',
   '项目完成需由 superadmin 审批':'Project completion needs superadmin approval',
-  '只有管理员可以重新开启已结束的项目':'Only an admin can reopen a finished project',
+  '项目已结束，只有管理员可以修改或删除':'This project has finished; only an admin can change or delete it',
   '不能绕过审批更改项目状态':'Project status can’t change without approval',
   '有截止日期的项目必须填写结束日期':'Projects with a deadline need an end date',
   '只能处理自己的协作邀请':'You can only answer your own collaboration invitations',

@@ -392,7 +392,7 @@ class ChatTests(unittest.TestCase):
             self.store.action(self.member, 'project.member.remove',
                               {'id': project['id'], 'member': 'member1'})
 
-    def test_the_project_owner_and_creator_are_in_the_workspace_by_definition(self):
+    def test_the_project_owner_is_in_the_workspace_by_definition(self):
         project = self.make_project('Owner 自然在内')
         rooms = self.store.action(self.admin, 'chat.list', {})['previews']
         self.assertNotIn(project['id'], rooms, '还没人说话的工作区没有摘要')
@@ -400,6 +400,29 @@ class ChatTests(unittest.TestCase):
         self.assertIn(project['id'],
                       self.store.action(self.admin, 'chat.list', {})['previews'],
                       'Owner 不需要被邀请就能用这个工作区')
+
+    def test_having_created_a_project_is_not_a_way_back_in(self):
+        self.store.create_user('founder', 'password-long', False)
+        founder = self.store.user('founder')
+        project = self.store.put('projects', {'name': '交接过的项目', 'owner': 'member1', 'creator': 'founder', 'status': 'active',
+                                              'members': {'member1': 'accepted', 'founder': 'accepted'}, 'start': '2026-01-01'})
+        self.store.put('files', {'id': 'f1', 'projectId': project['id'], 'name': '方案.txt', 'uploader': 'member1'})
+        self.store.db.commit()
+        self.store.action(founder, 'chat.send', {'body': '我还在项目里', 'channel': project['id']})
+        self.assertIn(project['id'], [p['id'] for p in self.store.snapshot(founder)['projects']])
+        self.store.action(founder, 'project.member.remove', {'id': project['id'], 'member': 'founder'})
+        snap = self.store.snapshot(founder)
+        self.assertEqual((snap['projects'], snap['files'], snap['meetings']), ([], [], []), '退出后项目、文件、会议都不再可见')
+        for action, data in (('chat.list', {'channel': project['id']}), ('chat.send', {'channel': project['id'], 'body': 'x'}),
+                             ('meeting.list', {'projectId': project['id']})):
+            with self.subTest(action=action), self.assertRaises(Problem):
+                self.store.action(founder, action, data)
+        # The same holds once the project is a record in the archive.
+        self.store.put('projects', {**self.store.get('projects', project['id']), 'status': 'done'})
+        self.store.db.commit()
+        self.assertEqual(self.store.snapshot(founder)['fileArchives'], [])
+        self.assertEqual([p['id'] for p in self.store.snapshot(self.member)['fileArchives']], [project['id']], '仍在项目里的人照常能读归档')
+
 
 if __name__ == '__main__':
     unittest.main()

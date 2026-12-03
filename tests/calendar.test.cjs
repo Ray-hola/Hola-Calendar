@@ -840,7 +840,7 @@ test('the @ picker in a project room only offers people who can open that room',
          S.projects=[{id:'live1',name:'市场周报',status:'active',owner:'wang00',creator:'zhao03',members:{he01:'accepted',li02:'pending'}}];`);
   a.run(`var chatChannel='live1';const CHAT_EVERYONE=${JSON.stringify(CHAT_EVERYONE)};` + liftFunction('chatMentionCandidates'));
   const ids = () => JSON.parse(a.run('JSON.stringify(chatMentionCandidates("").map(u=>u.id))'));
-  assert.deepEqual(ids(), [CHAT_EVERYONE, 'superadmin', 'he01', 'zhao03'], '未接受邀请的人进不了项目频道，不该出现在候选里');
+  assert.deepEqual(ids(), [CHAT_EVERYONE, 'superadmin', 'he01'], '没加入的人和只是创建过项目的人都进不了项目频道，不该出现在候选里');
   a.run("chatChannel='general'");
   assert.deepEqual(ids(), [CHAT_EVERYONE, 'superadmin', 'he01', 'li02', 'zhao03'], '团队频道仍然可以 @ 任何人');
 });
