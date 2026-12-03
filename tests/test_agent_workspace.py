@@ -281,6 +281,44 @@ class AgentWorkspaceTests(unittest.TestCase):
         self.assertEqual({r['id'] for r in owner.query({'sql':'SELECT id FROM profiles'})['rows']},{'owner','mate'})
         self.assertEqual({r['id'] for r in mine.query({'sql':'SELECT id FROM profiles'})['rows']},{'mate'})
 
+    def test_an_owner_sees_a_members_totals_but_only_the_entries_from_their_own_project(self):
+        inside = self.task('项目内任务', projectId='p', status='done')
+        elsewhere = self.task('别处的临时任务', creator='mate', status='done')
+        self.store.put('logs', {'id': 'log-inside', 'taskId': inside['id'], 'actor': 'mate', 'kind': 'complete',
+                                'estimated': 30, 'actual': 30, 'summary': '项目内的总结'})
+        self.store.put('logs', {'id': 'log-elsewhere', 'taskId': elsewhere['id'], 'actor': 'mate', 'kind': 'complete',
+                                'estimated': 30, 'actual': 20, 'summary': '别处的总结', 'followup': '别处的后续'})
+        self.store.put('logs', {'id': 'log-gone', 'taskId': 'deleted-task', 'actor': 'mate', 'kind': 'defer', 'reason': '已删除任务的原因'})
+        self.store.put('corrections', {'id': 'c1', 'user': 'mate', 'text': '我其实更擅长写文档'})
+        self.store.db.commit()
+        row = lambda viewer: next(r for r in self.store.workspace_rows(viewer, 'profiles') if r['user'] == 'mate')
+        owner = row(self.store.user('owner'))
+        self.assertEqual((owner['completed'], owner['deferrals']), (2, 1), '汇总数字仍是这个人的全部工作')
+        self.assertEqual([l['id'] for l in owner['sources']], ['log-inside'], 'Owner 只拿到自己项目任务的记录')
+        self.assertEqual(owner['corrections'], [])
+        text = self.workspace(self.store.user('owner')).query({'sql': "SELECT data FROM profiles WHERE id='mate'"})['rows'][0]['data']
+        for private in ('别处的总结', '别处的后续', '已删除任务的原因', '我其实更擅长写文档'):
+            self.assertNotIn(private, text, 'data 列也不能带出：' + private)
+        for viewer in (self.member, self.admin):
+            full = row(viewer)
+            self.assertEqual({l['id'] for l in full['sources']}, {'log-inside', 'log-elsewhere', 'log-gone'})
+            self.assertEqual([c['text'] for c in full['corrections']], ['我其实更擅长写文档'])
+
+    def test_an_owner_gets_no_profile_for_someone_who_has_not_joined(self):
+        self.project['members'].update(outsider='pending')
+        self.store.put('projects', self.project)
+        self.store.db.commit()
+        seen = lambda: {r['id'] for r in self.store.workspace_rows(self.store.user('owner'), 'profiles')}
+        self.assertEqual(seen(), {'owner', 'mate'}, '邀请还没落定的人不在内')
+        self.project['members'].update(outsider='rejected')
+        self.store.put('projects', self.project)
+        self.store.db.commit()
+        self.assertEqual(seen(), {'owner', 'mate'}, '拒绝了邀请的人也不在内')
+        self.project['members'].update(outsider='accepted')
+        self.store.put('projects', self.project)
+        self.store.db.commit()
+        self.assertEqual(seen(), {'owner', 'mate', 'outsider'})
+
     def test_legacy_or_malformed_budgets_never_disable_the_new_ceiling(self):
         for value,expected in [(80000,16000),(200000,32000),(500000,64000),(0,64000),([],32000),({},32000),(True,32000),('unlimited',32000)]:
             record=self.store._llm_record();record['value']['contextChars']=value;self.store.put('settings',record)
