@@ -28,7 +28,7 @@ TABLES = {
     'repeats': ('有权查看的固定安排；assignees 为 JSON 数组', 'id name desc projectId assignees active start end time duration priority'),
     'achievements': ('按现有成果库权限可见的历史项目与结项资料', 'id name owner status completedAt completionReport taskStats'),
     'files': ('有权读取的项目附件元数据；不含文件字节', 'id projectId name contentType size uploader createdAt'),
-    'file_projects': ('附件所属项目的可见索引，含仍有权读取附件的归档项目；不含归档项目私密正文', 'id name owner status end completedAt folderId'),
+    'file_projects': ('有附件或会议的项目的可见索引，含仍有权读取的归档项目；不含归档项目私密正文', 'id name owner status end completedAt folderId'),
     'folders': ('有权查看的项目文件夹', 'id name order createdAt'),
     'profiles': ('按工作台既有权限可见的成员工作画像', 'id user completed ratio efficiency minutes load deferrals suitable'),
     'requests': ('发给当前账户的项目邀请', 'id projectId to from status createdAt'),
