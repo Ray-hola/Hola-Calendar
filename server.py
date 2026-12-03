@@ -2244,13 +2244,24 @@ class Store:
         return self.can_read_project_files(user, p)
 
     def can_read_project_files(self, user, p):
-        """Project participants keep read access to their archived attachments."""
-        return bool(user['admin'] or p['owner']==user['id'] or p['creator']==user['id']
+        """Project participants keep read access to their archived attachments.
+
+        Who created the project is a fact about its history, not a way in:
+        access follows the current Owner and the accepted members only.
+        """
+        return bool(user['admin'] or p['owner']==user['id']
                     or p['members'].get(user['id'])=='accepted')
 
     def project_owner(self, user, p):
         if not user['admin'] and p['owner']!=user['id']:
             raise Problem(403, '只有项目 Owner 或 superadmin 可以操作')
+
+    def project_editor(self, user, p):
+        """Who may change the project itself: its Owner while it runs, and only
+        an admin once it has finished and become a record in 成果库."""
+        self.project_owner(user, p)
+        if p.get('status') in ('done','archived') and not user['admin']:
+            raise Problem(403, '项目已结束，只有管理员可以修改或删除')
 
     def upload_file(self, user, project_id, name, content_type, raw):
         """Keep one file in a project's space.  Anyone working on the project
@@ -3048,6 +3059,7 @@ class Store:
             at=now()
             self.advance_due_tasks(at)
             self.settle_legacy_task_approvals()
+            self.resume_paused_projects()
             self.accept_pending_invitations()
             # Everything below only reads, so each table is parsed once.
             self._reads.cache={}
@@ -3414,7 +3426,7 @@ class Store:
         """
         if user['admin']:
             return True
-        if project.get('owner') == user['id'] or project.get('creator') == user['id']:
+        if project.get('owner') == user['id']:
             return True
         return (project.get('members') or {}).get(user['id']) == 'accepted'
 
@@ -3672,6 +3684,20 @@ class Store:
             self.db.execute('DELETE FROM tasks WHERE id=?',(copy['id'],))
             self.audit('system','task.carry_folded',{'taskId':source['id'],'removedCopy':copy['id'],'copyDate':copy.get('date')})
             folded+=1
+
+    def resume_paused_projects(self):
+        """Projects no longer pause: one that was paused is running again.
+
+        Paused work could still be started, finished and added to, so the
+        state only blocked a few entry points. Runs inside the snapshot and
+        scheduler transactions; after the first pass there is nothing left.
+        """
+        resumed=0
+        for p in self.all('projects'):
+            if p.get('status')=='paused':
+                p['status']='active';self.put('projects',p);resumed+=1
+        if resumed:self.audit('system','project.pause_retired',{'projects':resumed})
+        return resumed
 
     def settle_legacy_task_approvals(self):
         """Finish submissions left waiting from when completion needed approval.
@@ -4029,7 +4055,7 @@ class Store:
             # removes the project's tasks and every record that pointed at the
             # project or those tasks.
             p=self.get('projects',d.get('id'))
-            self.project_owner(user,p)
+            self.project_editor(user,p)
             if str(d.get('confirm','')).strip()!=p['name']:
                 raise Problem(400,'请输入完整的项目名称以确认删除')
             tasks=[t for t in self.all('tasks') if t.get('projectId')==p['id']]
@@ -4247,7 +4273,7 @@ class Store:
             # 项目空间: the background, who does what and the folder.  Kept apart
             # from project.update so a project still waiting for approval can be
             # written up before it starts.
-            p=self.get('projects',d.get('id'));self.project_owner(user,p)
+            p=self.get('projects',d.get('id'));self.project_editor(user,p)
             if 'background' in d:p['background']=str(d['background'] or '')[:20000]
             if 'staffing' in d:
                 staffing=d['staffing'] if isinstance(d['staffing'],dict) else {}
@@ -4266,18 +4292,15 @@ class Store:
             self.drop_file(f['id'])
             return {'id':f['id'],'deleted':True}
         if action=='project.update':
-            p=self.get('projects',d['id']);self.project_owner(user,p);old=dict(p)
+            p=self.get('projects',d['id']);self.project_editor(user,p);old=dict(p)
             if 'status' in d and d['status']!=p['status']:
                 # A status only moves here between the states a project has
                 # after approval; creating and closing one keep their own
                 # reviews, and only an admin closes or reopens a project.
-                if p['status'] not in ('active','paused','done','archived'):
+                if p['status'] not in ('active','done','archived'):
                     raise Problem(400,'不能绕过审批更改项目状态')
-                if not user['admin']:
-                    if d['status'] in ('done','archived'):
-                        raise Problem(403,'项目完成需由 superadmin 审批')
-                    if p['status'] in ('done','archived'):
-                        raise Problem(403,'只有管理员可以重新开启已结束的项目')
+                if not user['admin'] and d['status'] in ('done','archived'):
+                    raise Problem(403,'项目完成需由 superadmin 审批')
             if d.get('owner') and d['owner']!=p['owner']:
                 self.admin(user)
                 if self.user(d['owner'])['admin']:raise Problem(400,'管理员账号不担任项目 Owner')
@@ -4285,7 +4308,7 @@ class Store:
             for k in ('name','desc','priority','priorityLocked','status','start','end','cycle'):
                 if k in d:p[k]=d[k]
             p['name']=required(p,'name')
-            if p['status'] not in ('active','paused','done','archived'):raise Problem(400,'不能绕过审批更改项目状态')
+            if p['status'] not in ('active','done','archived'):raise Problem(400,'不能绕过审批更改项目状态')
             if p['priority'] not in ('P0','P1','P2'):raise Problem(400,'优先级无效')
             p['start']=valid_date(p.get('start') or now().date().isoformat());p['end']=valid_date(p['end']) if p.get('end') else None
             if p['end'] and p['end']<p['start']:raise Problem(400,'结束日期不能早于开始日期')
@@ -5277,6 +5300,7 @@ class Store:
         at=at.astimezone(TZ);count=0
         with self.lock, self.db:
             self.settle_legacy_task_approvals()
+            self.resume_paused_projects()
             self.accept_pending_invitations()
             self.materialize(at.date(), repeat_end(at.date()))
             # Roll unfinished work forward at the first scheduler run of a new day.

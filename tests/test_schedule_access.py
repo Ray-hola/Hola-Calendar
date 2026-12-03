@@ -446,9 +446,9 @@ class ScheduleAccessTests(unittest.TestCase):
             with self.assertRaises(Problem) as error:
                 self.store.action(actor, 'task.update', {'id': task['id'], 'assignee': 'test001'})
             self.assertEqual(error.exception.status, 409)
-        self.store.action(self.admin, 'project.update', {'id': project['id'], 'status': 'paused'})
+        self.store.action(self.admin, 'project.update', {'id': project['id'], 'status': 'done'})
         with self.assertRaises(Problem):
-            self.store.action(self.admin, 'task.create', {'name': 'paused', 'projectId': project['id']})
+            self.store.action(self.admin, 'task.create', {'name': 'closed', 'projectId': project['id']})
         with self.assertRaises(Problem):
             self.store.action(self.admin, 'assignment.manual', {'projectId': project['id'], 'taskId': task['id'], 'assignee': 'test001'})
 

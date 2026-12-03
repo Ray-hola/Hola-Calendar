@@ -5426,7 +5426,7 @@ function renderScheduleScope(){
   $('#scheduleScopeHint').textContent=tr('{0} {1} 项任务 · {2} 人有安排',UI.view==='calendar'?tr('当前周'):tr('当日'),tasks.length,new Set(tasks.map(t=>t.assignee)).size);
   select.onchange=()=>{UI.member=select.value;renderStats();switchView(UI.view)};
 }
-const projectStatus=p=>projectOverdue(p)?tr('已逾期 {0} 天',projectOverdue(p)):({active:tr('进行中'),pending:tr('待审批'),pending_completion:tr('完成待审批'),rejected:tr('已驳回'),paused:tr('已暂停'),done:tr('已完成'),archived:tr('已归档')}[p.status]||tr('未设置'));
+const projectStatus=p=>projectOverdue(p)?tr('已逾期 {0} 天',projectOverdue(p)):({active:tr('进行中'),pending:tr('待审批'),pending_completion:tr('完成待审批'),rejected:tr('已驳回'),done:tr('已完成'),archived:tr('已归档')}[p.status]||tr('未设置'));
 /* Passing the end date does not close a project; it shows as overdue until it is completed or moved. */
 const isProjectHidden=p=>Boolean(p&&(p.status==='done'||p.status==='archived'));
 const projectOverdue=p=>p?.status==='active'&&p.end&&S.today&&p.end<S.today?daysCount(p.end,S.today):0;
@@ -7574,7 +7574,7 @@ function planMutationHTML(board,x,kind){
   const op=planOperation(x),path=planMutationPath(x,kind),project=kind==='project',attr=project?`data-ref="${escapeHTML(x.ref)}"`:`data-key="${escapeHTML(x.key)}"`;
   const label=op==='delete'?(project?tr('删除项目'):tr('删除任务')):(project?tr('修改项目'):tr('修改任务'));
   const fieldLabels={name:tr('名称'),desc:tr('说明'),owner:'Owner',start:tr('开始日期'),end:tr('截止日期'),cycle:tr('周期'),priority:tr('优先级'),status:tr('状态'),assignee:tr('负责人'),date:tr('日期'),deadline:tr('截止日期'),time:tr('时间'),duration:tr('时长'),addMembers:tr('新增协作者'),removeMembers:tr('移出协作者')};
-  const display=(k,v)=>Array.isArray(v)?v.map(nameOf).join('、')||'—':v==null||v===''?'—':['owner','assignee'].includes(k)?nameOf(v):k==='status'?({todo:tr('待开始'),doing:tr('进行中'),active:tr('进行中'),paused:tr('已暂停'),done:tr('已完成'),archived:tr('已归档')}[v]||v):k==='cycle'?({infinite:tr('无截止日期'),range:tr('固定周期'),deadline:tr('截止日期')}[v]||v):String(v);
+  const display=(k,v)=>Array.isArray(v)?v.map(nameOf).join('、')||'—':v==null||v===''?'—':['owner','assignee'].includes(k)?nameOf(v):k==='status'?({todo:tr('待开始'),doing:tr('进行中'),active:tr('进行中'),done:tr('已完成'),archived:tr('已归档')}[v]||v):k==='cycle'?({infinite:tr('无截止日期'),range:tr('固定周期'),deadline:tr('截止日期')}[v]||v):String(v);
   const select=(key,title,values)=>`<label>${title}<select data-f="${key}">${values.map(([v,l])=>`<option value="${escapeHTML(v)}"${x[key]===v?' selected':''}>${escapeHTML(l)}</option>`).join('')}</select></label>`;
   const input=(key,title,type='date')=>`<label>${title}<input data-f="${key}" type="${type}" value="${escapeHTML(x[key]??'')}"${type==='date'?` max="${DATE_HORIZON}"`:type==='number'?' min="1" max="1440"':''}></label>`;
   const changes=Object.entries(planChanges(x,kind));
@@ -7587,7 +7587,7 @@ function planMutationHTML(board,x,kind){
     body=`<p class="plan-target">${tr('正在修改：{0}',escapeHTML(x.before?.name||''))}</p><input class="plan-title" data-f="name" value="${escapeHTML(x.name)}" maxlength="120" aria-label="${tr('{0}名称',project?tr('项目'):tr('任务'))}"><textarea class="plan-desc" data-f="desc" rows="2" aria-label="${tr('说明')}">${escapeHTML(x.desc)}</textarea><div class="plan-grid">`;
     if(project){
       if(S.user.admin)body+=select('owner','Owner',S.users.filter(u=>u.active&&!u.admin).map(u=>[u.id,nameOf(u.id)]));
-      body+=input('start',tr('开始'))+input('end',tr('截止（可空）'))+select('priority',tr('优先级'),['P0','P1','P2'].map(v=>[v,v]))+select('status',tr('状态'),(S.user.admin?['active','paused','done','archived']:['active','paused']).map(v=>[v,display('status',v)]));
+      body+=input('start',tr('开始'))+input('end',tr('截止（可空）'))+select('priority',tr('优先级'),['P0','P1','P2'].map(v=>[v,v]))+(S.user.admin?select('status',tr('状态'),['active','done','archived'].map(v=>[v,display('status',v)])):'');
     }else{
       body+=select('assignee',tr('负责人'),path.assignees.map(id=>[id,nameOf(id)]))+input('date',tr('日期'))+input('deadline',tr('截止（可空）'))+input('time',tr('时间'),'time')+input('duration',tr('时长（分钟）'),'number')+select('priority',tr('优先级'),['P0','P1','P2'].map(v=>[v,v]))+select('status',tr('状态'),['todo','doing'].map(v=>[v,display('status',v)]));
     }
@@ -8085,7 +8085,7 @@ function chatMentionCandidates(query){
   /* In a project's room only its own people can be reached; the server drops
      anyone else from the message, so they are not offered either. */
   const room=(S.projects||[]).find(p=>p.id===chatChannel);
-  const inRoom=u=>!room||u.admin||room.owner===u.id||room.creator===u.id||(room.members||{})[u.id]==='accepted';
+  const inRoom=u=>!room||u.admin||room.owner===u.id||(room.members||{})[u.id]==='accepted';
   const list=(S.users||[]).filter(u=>u.active&&u.id!==S.user?.id&&inRoom(u))
     .filter(u=>!q||(u.displayName||'').toLowerCase().includes(q)||u.id.toLowerCase().includes(q))
     .slice(0,6);
