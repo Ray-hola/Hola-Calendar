@@ -1033,21 +1033,10 @@ test('a mark at the head of a message is what makes it a planning request', () =
     '只有开头才算，句子中间的不算');
 });
 
-test('the planning rule rides in the system prompt, not around the message', () => {
-  const a = app();
-  a.run(['AGENT_PLAN_RULE', 'agentSystemPrompt'].map(liftFunction).join('\n'));
-
-  const planning = a.run("agentSystemPrompt({role:'superadmin',mode:'operator'},true)");
-  assert.ok(planning.includes('<plan>'), '规划时要求输出 <plan> 块');
-  assert.ok(planning.includes('不要执行任何操作'), '明确说了这一步不动手');
-  assert.ok(planning.includes('<action>'), '并点名禁止 <action>');
-
-  const normal = a.run("agentSystemPrompt({role:'superadmin',mode:'operator'},false)");
-  assert.ok(!normal.includes('<plan>'), '普通对话不该带上规划规则');
-  assert.ok(normal.includes('<action>'), '普通对话仍然允许动作块');
-
-  assert.ok(!/AGENT_PLAN_PROMPT/.test(source),
-    '旧的「把提示词包在用户消息外面」的写法应已移除，否则记录里存的就是提示词而不是原话');
+test('the page sends the conversation and leaves the working instructions to the server', () => {
+  assert.ok(!/agentSystemPrompt|AGENT_PLAN_RULE|AGENT_PLAN_PROMPT/.test(source), '规划规则和执行规则只写在服务端');
+  assert.ok(!/role:'system'/.test(source), '页面不再自己拼 system 消息');
+  assert.ok(/planning,lang:LANG,/.test(source), '只告诉服务端这是不是规划请求，以及界面语言');
 });
 
 test('管理任务 / 项目 is a mode: switching it on never sends, and it stays on across messages', () => {

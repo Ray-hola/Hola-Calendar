@@ -135,6 +135,38 @@ UNAUDITED_ACTIONS = ('formdraft.save', 'formdraft.delete', 'chat.list', 'chat.pr
 # and the reason "no limit at all" is not an option: a limit that is removed
 # here simply becomes a 413 there, with a worse message and no idea which turn
 # was at fault.
+# What the assistant is told about how to work, beyond the permission policy
+# in llm_chat. The page used to compose these and send them as its own system
+# message; they are composed here now, so the rules the model hears and the
+# rules the server enforces are written in one place.
+AGENT_PLAN_RULE = (
+    '这次是一条任务/项目管理请求。先判断是新建、修改还是删除：说「删掉/清掉/移除」的是删除已有任务，绝不能起草成一张名叫「删掉…」的新任务。把需求起草成可编辑卡片，operation 为 create/update/delete，修改或删除须先用 workspace_query 查出全部匹配的真实 id，只传要改的字段。'
+    '但不要执行任何操作，不要输出 <action> 动作块，也不要声称已经创建——用户会在卡片上逐个修改，再自己确认。'
+    '先用一句话（不超过 30 字，不列步骤，不解释你的推理）说明你怎么拆的，然后另起一行输出一个 <plan> 块，块里是单行 JSON 对象：'
+    '<plan>{"projects":[{"ref":"P1","name":"项目名","desc":"一句话说明","start":"YYYY-MM-DD","end":"YYYY-MM-DD 或空","owner":"负责人账户","members":["协作者账户"]}],'
+    '"tasks":[{"name":"任务名","desc":"可选","projectId":"已有项目ID","projectRef":"P1","assignee":"负责人账户","date":"YYYY-MM-DD","time":"HH:MM","duration":分钟数,"priority":"P0/P1/P2"}]}</plan>。'
+    '规则：只有这件事明显是一个要多人、多步推进的新目标，而且已有项目里没有合适的，才起草新项目，否则 projects 留空；'
+    '任务放进已有项目时写 projectId，放进新项目时写 projectRef，都不写就是临时任务。'
+    'name 只写事情本身，不带项目名前缀；projectId 与账户必须是数据里真实存在的 id（账户写 id，不是中文名）；'
+    'date 不早于今天、不晚于可排期上限；用户没说的按默认补齐：负责人为点名的人，否则当前账户；日期今天；时间 09:00；时长 60；优先级 P1。'
+    '只有新建时，缺少项目名、任务名、负责人等信息才用空字符串起草，并用 missing 说明要补充什么；修改或删除查不到匹配项时，直接说明结果。'
+    '如果用户点名了不存在或不能确定的负责人，不要擅自改派；assignee 留空并在 missing 中注明。宁可少拆几张，也不要编造不存在的项目或账户。'
+)
+AGENT_OPERATOR_RULE = (
+    '任务和项目的创建/修改/删除必须调用 work_cards 起草卡片，等待用户检查后手动确认。'
+    '其他管理操作才输出一个 <action>{"action":"…","data":{…}}</action> 动作块，一次只输出一个动作，然后停下来等待系统回执。'
+    '系统会把结果以【系统回执】或【系统回执·失败】的形式发给你。'
+    '收到成功回执后，先看回执里的「数据核对」，确认这一步确实产生了预期的变化，再输出下一个动作；核对结果与预期不符就先修正它。'
+    '如果用户的目标还没完成就继续输出下一个动作，完成了就用一句话总结并明确结束。'
+    '收到失败回执时先读懂原因：如果是缺了前置步骤（例如负责人还没加入项目、项目还没审批），就输出补救动作把它补上再继续；如果确实做不到，用一句话说明原因并结束。'
+    '绝对不要在收到回执之前声称操作已经完成，也不要重复提交同一个已经失败的动作。'
+)
+AGENT_READONLY_RULE = '你是只读助手，可用 work_cards 起草任务/项目管理卡片交给用户确认，不能代为执行修改或审批。'
+AGENT_REPLY_IN_ENGLISH = (
+    '\n\nThe user is using the English interface. Reply in English, and write card names, descriptions and summaries in English; keep the names of existing projects, tasks and accounts exactly as they are.'
+)
+AGENT_RULE_LABELS = {'direct': '直接创建', 'approval': '需审批', 'none': '不允许'}
+
 MAX_MESSAGE_CHARS = 40_000
 MAX_TRANSCRIPT_CHARS = 40_000
 MAX_WORK_CARD_CHARS = 120_000
@@ -1311,6 +1343,30 @@ class Store:
                 'message': f'模型「{model}」验证成功 · {len(models)} 个可用模型' if models
                 else f'模型「{model}」验证成功（未取得模型列表）'}
 
+    def agent_briefing(self, user, caps, planning, language):
+        """The assistant's working instructions for this account and this turn.
+
+        Planning turns draft cards and are told the account's own creation
+        rules; other turns either run the confirm-and-receipt loop (operator)
+        or only read. The prompts are Chinese because the server's receipts
+        and checks are; an English interface only asks for English replies.
+        """
+        reply = AGENT_REPLY_IN_ENGLISH if language == 'en' else ''
+        role, mode = caps.get('role') or 'member', caps.get('mode') or 'readonly'
+        if planning:
+            own = ''
+            if not user.get('admin'):
+                rules = self.creation_rules(user)
+                label = lambda key: AGENT_RULE_LABELS.get(rules.get(key), str(rules.get(key)))
+                own = (f'当前账户 {user["id"]} 的创建规则：新项目{label("project")}，给自己的临时任务{label("tempTask")}，'
+                       f'在参与的项目里建任务{label("projectTask")}（自己做 Owner 的项目总能直接建）；'
+                       + ('临时任务只能给自己，不要起草指派给别人的临时任务；' if rules.get('tempAssign') == 'self'
+                          else '临时任务可以给自己，也可以指派给任何成员；')
+                       + '新项目由当前账户做 Owner。规则为「不允许」的那类卡片不要起草。')
+            return f'你是「哗啦待办」的安排助手。当前账户角色：{role}。{own}{AGENT_PLAN_RULE}{reply}'
+        rule = AGENT_OPERATOR_RULE if mode == 'operator' else AGENT_READONLY_RULE
+        return f'你是「哗啦待办」工作助手。当前账户角色：{role}，权限模式：{mode}。遵守服务端权限边界：{rule}{reply}'
+
     def llm_chat(self, user, data):
         """Proxy a chat request to an OpenAI-compatible endpoint.
 
@@ -1343,24 +1399,32 @@ class Store:
                     raise Problem(400, '消息内容不能为空')
                 continue
             messages.append({'role': item['role'], 'content': scrub(content)})
+        # Every system message is the server's to write. One from the caller
+        # is what an older page sent as its own instructions, or an attempt to
+        # replace them; either way it is not forwarded.
+        messages = [m for m in messages if m['role'] != 'system']
+        if not messages:
+            raise Problem(400, '请提供至少一条消息')
+        with self.lock:
+            caps = self.agent_capabilities(user)
+        planning = data.get('planning') is True
+        briefing = {'role': 'system', 'content': scrub(self.agent_briefing(user, caps, planning, data.get('lang')))}
 
         # The newest turns are the ones being talked about, so an over-long
         # conversation loses its oldest turns rather than being refused. The
         # final message is never dropped, and the model is told that something
         # was left out instead of being left to invent the missing context.
-        head = 1 if messages and messages[0]['role'] == 'system' else 0
+        # The briefing counts towards the budget, as the page's own prompt did.
         dropped = 0
-        while len(messages) > head + 1 and sum(len(m['content']) for m in messages) > MAX_TRANSCRIPT_CHARS:
-            messages.pop(head)
+        while len(messages) > 1 and len(briefing['content']) + sum(len(m['content']) for m in messages) > MAX_TRANSCRIPT_CHARS:
+            messages.pop(0)
             dropped += 1
-        if dropped:
-            messages.insert(head, {'role': 'system', 'content':
-                                   '（更早的 %d 轮对话因长度限制已省略，必要时先向用户确认。）' % dropped})
+        # The notice travels with the instructions, so the later context-budget
+        # pass cannot drop the one line that says something is missing.
+        guidance = [briefing] + ([{'role': 'system', 'content':
+                                   '（更早的 %d 轮对话因长度限制已省略，必要时先向用户确认。）' % dropped}] if dropped else [])
         # Keep the permission contract in the model context as a second line of
         # defence; actual mutations still go through Store.action authorization.
-        with self.lock:
-            caps = self.agent_capabilities(user)
-        planning = data.get('planning') is True
         operator = caps['mode'] == 'operator' and not planning
         if planning:
             policy = ('你是「哗啦待办」的管理助手。只起草项目和任务卡片，不能执行操作，也不要输出 <action>。'
@@ -1417,9 +1481,7 @@ class Store:
                     and (parent.get('conversation') or AGENT_LEGACY_CONVERSATION) == (data.get('sessionId') or AGENT_LEGACY_CONVERSATION)):
                 environment['continuations'] = parent.get('toolState') or []
         policy += '\n环境中的 continuations 只记录同一对话上轮未读查询的位置；用户要求继续时可以沿用参数重新调用工具，不能把进度当成查询结果。'
-        prefix = [{'role': 'system', 'content': policy}, {'role': 'system', 'content': compact(environment)}]
-        if messages and messages[0]['role'] == 'system':
-            prefix.append(messages.pop(0))
+        prefix = [{'role': 'system', 'content': policy}, {'role': 'system', 'content': compact(environment)}] + guidance
         goal = data.get('runGoal')
         if goal:
             if not isinstance(goal, str) or len(goal) > MAX_MESSAGE_CHARS:
