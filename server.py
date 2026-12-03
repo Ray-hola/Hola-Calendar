@@ -1127,9 +1127,27 @@ class Store:
                            or p['id'] in file_pids and self.can_read_project_files(user, p)}
                 return [f for f in self.all('folders') if user['admin'] or f['id'] in visible]
             if table == 'profiles':
+                # An Owner plans with the people who have joined their projects;
+                # an invitation that was declined or never settled does not count.
                 owned = [p for p in projects if p.get('owner') == user['id'] and self.can_view_project(user, p)]
-                return [{**self.profile(u['id']), 'id': u['id']} for u in self.users()
-                        if user['admin'] or u['id'] == user['id'] or any(u['id'] in p.get('members', {}) for p in owned)]
+                tasks = {t['id']: t for t in self.all('tasks')}
+                rows = []
+                for u in self.users():
+                    whole = user['admin'] or u['id'] == user['id']
+                    if not whole and not any(p.get('members', {}).get(u['id']) == 'accepted' for p in owned):
+                        continue
+                    row = {**self.profile(u['id']), 'id': u['id']}
+                    if not whole:
+                        # The totals describe someone's whole workload, which is
+                        # what scheduling needs. The entries behind them carry
+                        # what that person wrote about work elsewhere, so an
+                        # Owner gets only those from tasks they can open, and
+                        # none of the person's own notes on their profile.
+                        row['sources'] = [l for l in row['sources'] if l.get('taskId') in tasks
+                                          and self.can_view_task(user, tasks[l['taskId']])]
+                        row['corrections'] = []
+                    rows.append(row)
+                return rows
             if table == 'requests':
                 return [r for r in self.all('requests') if r.get('to') == user['id']]
             if table == 'task_requests':
