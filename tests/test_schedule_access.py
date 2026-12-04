@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, time
 from zoneinfo import ZoneInfo
 TZ=ZoneInfo('Asia/Shanghai')
 from pathlib import Path
+from unittest.mock import patch
 
 from server import Store, Problem, now
 
@@ -649,6 +650,15 @@ class ScheduleAccessTests(unittest.TestCase):
         # Its assignee can still correct the record, which a settled history row would refuse.
         self.store.action(self.store.user('test002'), 'task.completion.update', {'id': source['id'], 'summary': '补充说明'})
 
+    def at_noon(self):
+        """Hold the server's clock at midday of the test's own day.
+
+        The two tests below ask whether a start time has arrived. Read off the
+        real clock, 00:01 has not arrived during the first minute of the day
+        and 23:59 has during the last, so a run at midnight failed.
+        """
+        return patch('server.now', return_value=datetime.combine(date.fromisoformat(self.day), time(12, 0), TZ))
+
     def test_task_auto_starts_when_scheduled_time_arrives(self):
         task = self.store.put('tasks', {
             'name': '到点自动开始', 'date': self.day, 'time': '00:01', 'duration': 30,
@@ -656,7 +666,8 @@ class ScheduleAccessTests(unittest.TestCase):
             'fixed': False, 'type': '通用',
         })
         self.store.db.commit()
-        self.store.snapshot(self.store.user('test002'))
+        with self.at_noon():
+            self.store.snapshot(self.store.user('test002'))
         self.assertEqual(self.store.get('tasks', task['id'])['status'], 'doing')
         self.assertTrue(any(l.get('taskId') == task['id'] and l.get('kind') == 'auto_start' for l in self.store.all('logs')))
 
@@ -667,7 +678,8 @@ class ScheduleAccessTests(unittest.TestCase):
             'fixed': False, 'type': '通用',
         })
         self.store.db.commit()
-        self.store.snapshot(self.store.user('test002'))
+        with self.at_noon():
+            self.store.snapshot(self.store.user('test002'))
         self.assertEqual(self.store.get('tasks', task['id'])['status'], 'todo')
 
     def test_daily_reports_skip_noon_draft_and_fallback_at_midnight(self):
